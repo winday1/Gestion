@@ -1,0 +1,8 @@
+{
+  "name": "MY GESTION by iDEVENIR",
+  "description": "Système centralisé de gestion administrative, organisationnelle et des ressources humaines de l'organisation iDEVENIR. Organiser aujourd'hui, structurer demain.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
