@@ -1,7 +1,12 @@
 {
+  "version": 2,
   "rewrites": [
     {
-      "source": "/((?!api/|firebase-messaging-sw\\.js|vendor/).*)",
+      "source": "/api/(.*)",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/((?!api/|vendor/|firebase-messaging-sw\\.js).*)",
       "destination": "/index.html"
     }
   ]
