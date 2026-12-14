@@ -17,7 +17,8 @@ import {
   requireRole,
   type AuthRequest,
 } from '../auth.ts';
-import { resolveSafeUploadPath, saveUploadedFile, type UploadedFilePayload } from '../uploads.ts';
+import { getFileBuffer, resolveSafeUploadPath, saveUploadedFile, type UploadedFilePayload } from '../uploads.ts';
+import { createInvitationRecord, expireStaleInvitations, resolveSafeOrigin } from '../invitations.ts';
 import type { ApplicationStatus, MissionPriority, MissionStatus, ReportType, UserRole } from '../../shared/types.ts';
 
 const router = Router();
@@ -209,7 +210,7 @@ router.get('/recruitment/applications', requireRole('drh'), (req, res) => {
   res.json({ applications });
 });
 
-router.get('/recruitment/applications/:id/cv', requireRole('drh'), (req, res) => {
+router.get('/recruitment/applications/:id/cv', requireRole('drh'), async (req, res) => {
   const id = Number(req.params.id);
   const app = db
     .prepare('SELECT cv_filename, cv_original_name FROM job_applications WHERE id = ?')
@@ -220,14 +221,15 @@ router.get('/recruitment/applications/:id/cv', requireRole('drh'), (req, res) =>
     return;
   }
 
-  const filePath = resolveSafeUploadPath(app.cv_filename);
-  if (!filePath) {
-    res.status(404).json({ error: 'Fichier CV introuvable sur le serveur.' });
+  const fileData = await getFileBuffer(app.cv_filename);
+  if (!fileData) {
+    res.status(404).json({ error: 'Fichier CV introuvable sur le serveur ou dans Supabase.' });
     return;
   }
 
-  res.setHeader('Content-Disposition', `attachment; filename="${app.cv_original_name || 'cv.pdf'}"`);
-  fs.createReadStream(filePath).pipe(res);
+  res.setHeader('Content-Type', fileData.mimeType || 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(app.cv_original_name || 'cv.pdf')}"`);
+  res.send(fileData.buffer);
 });
 
 router.patch('/recruitment/applications/:id', requireRole('drh'), (req: AuthRequest, res) => {
@@ -265,13 +267,13 @@ router.patch('/recruitment/applications/:id', requireRole('drh'), (req: AuthRequ
 router.post('/recruitment/applications/:id/convert', requireRole('drh'), (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
-    const { countryId, countryCode, departmentId, role, jobTitle, initialPassword } = req.body as {
+    const { countryId, countryCode, departmentId, role, jobTitle, origin } = req.body as {
       countryId?: number | null;
       countryCode?: string | null;
       departmentId: number | null;
       role?: UserRole;
       jobTitle?: string;
-      initialPassword?: string;
+      origin?: string;
     };
 
     const app = db.prepare('SELECT * FROM job_applications WHERE id = ?').get(id) as
@@ -320,30 +322,27 @@ router.post('/recruitment/applications/:id/convert', requireRole('drh'), (req: A
       return;
     }
 
-    const pwd = initialPassword && initialPassword.length >= 8 ? initialPassword : generateSixDigitCode() + 'Idv!';
-    const { hash, salt } = hashPassword(pwd);
     const memberCode = generateMemberCode();
-    const safeRole: UserRole =
+    const safeRole: 'president_national' | 'responsable_departement' | 'membre' =
       role === 'president_national' || role === 'responsable_departement' || role === 'membre' ? role : 'membre';
+    const effectiveJobTitle = jobTitle?.trim() || 'Nouveau membre recruté';
 
     const insertUser = db
       .prepare(
         `INSERT INTO users (member_code, first_name, last_name, email, phone, country_id, country_code, department_id, role, job_title, status, joined_at, password_hash, password_salt, email_verified)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', date('now'), ?, ?, 1)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_activation', date('now'), '', '', 0)`
       )
       .run(
         memberCode,
         app.first_name,
         app.last_name,
-        app.email,
+        app.email.toLowerCase(),
         app.phone,
         resolvedCountry.countryId,
         resolvedCountry.countryCode,
         departmentId ?? null,
         safeRole,
-        jobTitle?.trim() || 'Nouveau membre recruté',
-        hash,
-        salt
+        effectiveJobTitle
       );
 
     const newUserId = Number(insertUser.lastInsertRowid);
@@ -356,7 +355,7 @@ router.post('/recruitment/applications/:id/convert', requireRole('drh'), (req: A
       resolvedCountry.countryId,
       departmentId ?? null,
       safeRole,
-      jobTitle?.trim() || 'Nouveau membre recruté',
+      effectiveJobTitle,
       req.user!.id,
       'Intégration suite à recrutement',
       resolvedCountry.countryCode
@@ -366,20 +365,43 @@ router.post('/recruitment/applications/:id/convert', requireRole('drh'), (req: A
       id
     );
 
+    const invBundle = createInvitationRecord({
+      userId: newUserId,
+      sourceType: 'recruitment',
+      sourceId: id,
+      firstName: app.first_name,
+      lastName: app.last_name,
+      email: app.email,
+      phone: app.phone,
+      role: safeRole,
+      jobTitle: effectiveJobTitle,
+      countryId: resolvedCountry.countryId,
+      countryCode: resolvedCountry.countryCode,
+      countryName: resolvedCountry.countryName,
+      departmentId: departmentId ?? null,
+      createdByUserId: req.user!.id,
+      origin: resolveSafeOrigin(origin, req),
+    });
+
     logAudit(
       req.user!.id,
       'CANDIDATE_CONVERTED',
       'job_application',
       id,
-      `Candidat converti en membre ${memberCode} (#${newUserId})`,
+      `Candidat approuvé -> Membre ${memberCode} (#${newUserId}), invitation ${invBundle.invitationCode}`,
       getClientIp(req)
     );
 
     res.status(201).json({
-      message: 'Candidat converti en membre officiel.',
+      message: 'Candidat approuvé. Lien d’activation sécurisé généré pour WhatsApp.',
       userId: newUserId,
       memberCode,
-      temporaryPassword: pwd,
+      invitationCode: invBundle.invitationCode,
+      invitationId: invBundle.invitationId,
+      expiresAt: invBundle.expiresAt,
+      activationUrl: invBundle.activationUrl,
+      vercelActivationUrl: invBundle.vercelActivationUrl,
+      whatsappUrl: invBundle.whatsappUrl,
     });
   } catch (err) {
     console.error('Convert candidate error:', err);
@@ -498,7 +520,7 @@ router.get('/missions/eligible-recipients', (req: AuthRequest, res) => {
 router.post(
   '/missions',
   requireRole('drh', 'president_national', 'responsable_departement'),
-  (req: AuthRequest, res) => {
+  async (req: AuthRequest, res) => {
     try {
       const user = req.user!;
       const {
@@ -545,7 +567,7 @@ router.post(
       let attachmentName: string | null = null;
       let attachmentPath: string | null = null;
       if (attachment && attachment.base64Data) {
-        const saved = saveUploadedFile(attachment);
+        const saved = await saveUploadedFile(attachment);
         attachmentName = saved.originalName;
         attachmentPath = saved.storedName;
       }
@@ -616,6 +638,31 @@ router.post(
     }
   }
 );
+
+router.get('/missions/:id/attachment', async (req: AuthRequest, res) => {
+  const id = Number(req.params.id);
+  const mission = db.prepare('SELECT attachment_name, attachment_path FROM missions WHERE id = ?').get(id) as
+    | { attachment_name: string | null; attachment_path: string | null }
+    | undefined;
+
+  if (!mission || !mission.attachment_path) {
+    res.status(404).json({ error: 'Pièce jointe introuvable pour cette mission.' });
+    return;
+  }
+
+  const fileData = await getFileBuffer(mission.attachment_path);
+  if (!fileData) {
+    res.status(404).json({ error: 'Fichier physique introuvable sur le serveur ou dans Supabase.' });
+    return;
+  }
+
+  res.setHeader('Content-Type', fileData.mimeType || 'application/octet-stream');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${encodeURIComponent(mission.attachment_name || 'mission-piece-jointe.pdf')}"`
+  );
+  res.send(fileData.buffer);
+});
 
 router.patch('/missions/:id', (req: AuthRequest, res) => {
   try {
@@ -762,7 +809,7 @@ router.get('/reports/synthesis', requireRole('drh'), (_req, res) => {
   res.json({ byCountry, byDepartment });
 });
 
-router.post('/reports', (req: AuthRequest, res) => {
+router.post('/reports', async (req: AuthRequest, res) => {
   try {
     const user = req.user!;
     const {
@@ -805,7 +852,7 @@ router.post('/reports', (req: AuthRequest, res) => {
     let attachmentName: string | null = null;
     let attachmentPath: string | null = null;
     if (attachment && attachment.base64Data) {
-      const saved = saveUploadedFile(attachment);
+      const saved = await saveUploadedFile(attachment);
       attachmentName = saved.originalName;
       attachmentPath = saved.storedName;
     }
@@ -870,6 +917,31 @@ router.post('/reports', (req: AuthRequest, res) => {
     console.error('Create report error:', err);
     res.status(400).json({ error: err instanceof Error ? err.message : 'Erreur lors de la création du rapport.' });
   }
+});
+
+router.get('/reports/:id/attachment', async (req: AuthRequest, res) => {
+  const id = Number(req.params.id);
+  const report = db.prepare('SELECT attachment_name, attachment_path FROM reports WHERE id = ?').get(id) as
+    | { attachment_name: string | null; attachment_path: string | null }
+    | undefined;
+
+  if (!report || !report.attachment_path) {
+    res.status(404).json({ error: 'Pièce jointe introuvable pour ce rapport.' });
+    return;
+  }
+
+  const fileData = await getFileBuffer(report.attachment_path);
+  if (!fileData) {
+    res.status(404).json({ error: 'Fichier physique introuvable sur le serveur ou dans Supabase.' });
+    return;
+  }
+
+  res.setHeader('Content-Type', fileData.mimeType || 'application/octet-stream');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${encodeURIComponent(report.attachment_name || 'rapport-piece-jointe.pdf')}"`
+  );
+  res.send(fileData.buffer);
 });
 
 router.patch(
@@ -1010,6 +1082,7 @@ La Direction des Ressources Humaines — MY GESTION by iDEVENIR.`;
 }
 
 router.get('/nominations', (req: AuthRequest, res) => {
+  expireStaleInvitations();
   const user = req.user!;
   const { category, status } = req.query as Record<string, string | undefined>;
   const conditions: string[] = [];
@@ -1036,14 +1109,27 @@ router.get('/nominations', (req: AuthRequest, res) => {
   const nominations = db
     .prepare(
       `SELECT n.*,
-              cu.first_name || ' ' || cu.last_name AS candidate_name, cu.member_code AS candidate_code,
+              cu.first_name || ' ' || cu.last_name AS candidate_name,
+              cu.member_code AS candidate_code,
+              cu.phone AS candidate_phone,
+              cu.email AS candidate_email,
               pu.first_name || ' ' || pu.last_name AS proposed_by_name,
-              c.name AS country_name, d.name AS department_name
+              c.name AS country_name, d.name AS department_name,
+              inv.id AS invitation_id,
+              COALESCE(inv.status, n.invitation_status) AS invitation_status,
+              COALESCE(inv.invitation_code, n.invitation_code) AS invitation_code,
+              inv.expires_at AS invitation_expires_at,
+              COALESCE(inv.sent_at, n.invitation_sent_at) AS invitation_sent_at
        FROM nominations n
        JOIN users cu ON n.candidate_user_id = cu.id
        JOIN users pu ON n.proposed_by_user_id = pu.id
        JOIN countries c ON n.country_id = c.id
        LEFT JOIN departments d ON n.department_id = d.id
+       LEFT JOIN invitations inv ON inv.id = (
+         SELECT i2.id FROM invitations i2
+         WHERE i2.source_type = 'nomination' AND i2.source_id = n.id
+         ORDER BY i2.id DESC LIMIT 1
+       )
        ${whereSql}
        ORDER BY n.created_at DESC`
     )
@@ -1300,11 +1386,12 @@ router.patch('/nominations/:id', requireRole('drh'), (req: AuthRequest, res) => 
 router.patch('/nominations/:id/review', requireRole('drh'), (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
-    const { decision } = req.body as { decision: 'validee' | 'refusee' };
+    const { decision, origin } = req.body as { decision: 'validee' | 'refusee'; origin?: string };
 
     const nom = db
       .prepare(
-        `SELECT n.*, cu.first_name, cu.last_name, cu.member_code, c.name AS country_name, d.name AS department_name
+        `SELECT n.*, cu.first_name, cu.last_name, cu.member_code, cu.email AS candidate_email, cu.phone AS candidate_phone,
+                c.name AS country_name, c.code AS country_code, d.name AS department_name
          FROM nominations n
          JOIN users cu ON n.candidate_user_id = cu.id
          JOIN countries c ON n.country_id = c.id
@@ -1316,8 +1403,9 @@ router.patch('/nominations/:id/review', requireRole('drh'), (req: AuthRequest, r
           id: number;
           candidate_user_id: number;
           nomination_category: string;
-          proposed_role: UserRole;
+          proposed_role: 'president_national' | 'responsable_departement' | 'membre';
           country_id: number;
+          country_code: string;
           department_id: number | null;
           job_title: string;
           justification: string;
@@ -1327,6 +1415,8 @@ router.patch('/nominations/:id/review', requireRole('drh'), (req: AuthRequest, r
           first_name: string;
           last_name: string;
           member_code: string;
+          candidate_email: string;
+          candidate_phone: string;
           country_name: string;
           department_name: string | null;
         }
@@ -1345,19 +1435,20 @@ router.patch('/nominations/:id/review', requireRole('drh'), (req: AuthRequest, r
       ).run(ref, letterBody, req.user!.id, id);
 
       db.prepare(
-        `UPDATE users SET role = ?, country_id = ?, department_id = ?, job_title = ?, updated_at = datetime('now') WHERE id = ?`
-      ).run(nom.proposed_role, nom.country_id, nom.department_id, nom.job_title, nom.candidate_user_id);
+        `UPDATE users SET role = ?, country_id = ?, country_code = ?, department_id = ?, job_title = ?, updated_at = datetime('now') WHERE id = ?`
+      ).run(nom.proposed_role, nom.country_id, nom.country_code, nom.department_id, nom.job_title, nom.candidate_user_id);
 
       if (nom.proposed_role === 'president_national') {
         db.prepare('UPDATE countries SET president_user_id = ? WHERE id = ?').run(nom.candidate_user_id, nom.country_id);
       }
 
       db.prepare(
-        `INSERT INTO member_assignments (user_id, country_id, department_id, role, job_title, assigned_by_user_id, note)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO member_assignments (user_id, country_id, country_code, department_id, role, job_title, assigned_by_user_id, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         nom.candidate_user_id,
         nom.country_id,
+        nom.country_code,
         nom.department_id,
         nom.proposed_role,
         nom.job_title,
@@ -1365,13 +1456,53 @@ router.patch('/nominations/:id/review', requireRole('drh'), (req: AuthRequest, r
         `Nomination officielle validée (${ref})`
       );
 
+      const invBundle = createInvitationRecord({
+        userId: nom.candidate_user_id,
+        sourceType: 'nomination',
+        sourceId: id,
+        firstName: nom.first_name,
+        lastName: nom.last_name,
+        email: nom.candidate_email,
+        phone: nom.candidate_phone,
+        role: nom.proposed_role,
+        jobTitle: nom.job_title,
+        countryId: nom.country_id,
+        countryCode: nom.country_code,
+        countryName: nom.country_name,
+        departmentId: nom.department_id,
+        departmentName: nom.department_name,
+        createdByUserId: req.user!.id,
+        origin: resolveSafeOrigin(origin, req),
+      });
+
       createNotification(
         nom.candidate_user_id,
         'Nomination officielle validée',
         `Votre lettre de mission (${ref}) pour le poste de ${nom.job_title} est disponible.`,
         'nominations'
       );
-      logAudit(req.user!.id, 'NOMINATION_VALIDATED', 'nomination', id, `Nomination validée (${ref})`, getClientIp(req));
+      logAudit(
+        req.user!.id,
+        'NOMINATION_VALIDATED',
+        'nomination',
+        id,
+        `Nomination validée (${ref}) — Invitation ${invBundle.invitationCode} préparée`,
+        getClientIp(req)
+      );
+
+      res.json({
+        message: 'Nomination validée, lettre de mission émise et invitation d’activation générée.',
+        missionLetterRef: ref,
+        invitationId: invBundle.invitationId,
+        invitationCode: invBundle.invitationCode,
+        expiresAt: invBundle.expiresAt,
+        activationUrl: invBundle.activationUrl,
+        vercelActivationUrl: invBundle.vercelActivationUrl,
+        whatsappUrl: invBundle.whatsappUrl,
+        candidateName: `${nom.first_name} ${nom.last_name}`,
+        candidatePhone: nom.candidate_phone,
+      });
+      return;
     } else {
       db.prepare(
         `UPDATE nominations SET status = 'refusee', reviewed_by_user_id = ?, updated_at = datetime('now') WHERE id = ?`

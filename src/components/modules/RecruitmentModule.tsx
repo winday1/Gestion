@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Download, Plus, UserCheck, X } from 'lucide-react';
+import { Download, Plus, Send, UserCheck, X } from 'lucide-react';
 import { apiFetch, APPLICATION_STATUS_LABELS, downloadProtectedFile } from '../../lib/api.ts';
 import type {
   ApplicationStatus,
@@ -40,6 +40,16 @@ export const RecruitmentModule: React.FC = () => {
   const [convDeptId, setConvDeptId] = useState('');
   const [convRole, setConvRole] = useState<UserRole>('membre');
   const [convJobTitle, setConvJobTitle] = useState('');
+  const [whatsappModal, setWhatsappModal] = useState<{
+    invitationId: number;
+    invitationCode: string;
+    expiresAt: string;
+    activationUrl: string;
+    vercelActivationUrl?: string;
+    whatsappUrl: string;
+    name: string;
+    phone: string;
+  } | null>(null);
 
   const load = async () => {
     setError(null);
@@ -118,25 +128,48 @@ export const RecruitmentModule: React.FC = () => {
     if (!convertingApp) return;
     setError(null);
     try {
-      const res = await apiFetch<{ memberCode: string; temporaryPassword: string }>(
-        `/api/recruitment/applications/${convertingApp.id}/convert`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            countryId: convCountryId ? Number(convCountryId) : convertingApp.country_id ?? null,
-            departmentId: convDeptId ? Number(convDeptId) : null,
-            role: convRole,
-            jobTitle: convJobTitle,
-          }),
-        }
-      );
-      setFeedback(
-        `Candidat converti en membre officiel (${res.memberCode}) · Mot de passe temporaire : ${res.temporaryPassword}`
-      );
+      const res = await apiFetch<{
+        message: string;
+        memberCode: string;
+        invitationId: number;
+        invitationCode: string;
+        expiresAt: string;
+        activationUrl: string;
+        vercelActivationUrl?: string;
+        whatsappUrl: string;
+      }>(`/api/recruitment/applications/${convertingApp.id}/convert`, {
+        method: 'POST',
+        body: JSON.stringify({
+          countryId: convCountryId ? Number(convCountryId) : convertingApp.country_id ?? null,
+          departmentId: convDeptId ? Number(convDeptId) : null,
+          role: convRole,
+          jobTitle: convJobTitle,
+          origin: window.location.origin,
+        }),
+      });
+      setFeedback(`Candidat approuvé (${res.memberCode}) · Invitation ${res.invitationCode} prête pour WhatsApp.`);
+      setWhatsappModal({
+        invitationId: res.invitationId,
+        invitationCode: res.invitationCode,
+        expiresAt: res.expiresAt,
+        activationUrl: res.activationUrl,
+        vercelActivationUrl: res.vercelActivationUrl,
+        whatsappUrl: res.whatsappUrl,
+        name: `${convertingApp.first_name} ${convertingApp.last_name}`,
+        phone: convertingApp.phone,
+      });
       setConvertingApp(null);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Conversion impossible.');
+    }
+  };
+
+  const handleMarkWhatsAppSent = async (invitationId: number) => {
+    try {
+      await apiFetch(`/api/invitations/${invitationId}/whatsapp-sent`, { method: 'POST' });
+    } catch {
+      // ignore
     }
   };
 
@@ -492,6 +525,62 @@ export const RecruitmentModule: React.FC = () => {
                 Créer le compte membre
               </button>
             </form>
+          </div>
+        </div>
+      )}
+      {whatsappModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold text-emerald-700">Candidature approuvée par la DRH</p>
+                <h3 className="text-lg font-bold text-[#123B66] font-display">Invitation WhatsApp prête</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWhatsappModal(null)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-sm text-slate-600">
+              Un lien d’activation unique a été préparé pour <strong>{whatsappModal.name}</strong> ({whatsappModal.phone}) — Réf.{' '}
+              <span className="font-mono font-bold text-[#123B66]">{whatsappModal.invitationCode}</span>.
+            </p>
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-slate-700 break-all">
+              {whatsappModal.activationUrl}
+            </div>
+            {whatsappModal.vercelActivationUrl &&
+              whatsappModal.vercelActivationUrl !== whatsappModal.activationUrl && (
+                <div className="p-3 bg-sky-50 border border-sky-200 rounded-lg space-y-1">
+                  <p className="text-[11px] font-semibold text-[#123B66]">
+                    Lien officiel Vercel (accompagné dans le message WhatsApp) :
+                  </p>
+                  <p className="text-xs font-mono text-slate-700 break-all">
+                    {whatsappModal.vercelActivationUrl}
+                  </p>
+                </div>
+              )}
+            <div className="flex flex-col gap-2 pt-1">
+              <a
+                href={whatsappModal.whatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => void handleMarkWhatsAppSent(whatsappModal.invitationId)}
+                className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg flex items-center justify-center gap-2 shadow-sm"
+              >
+                <Send className="w-4 h-4" />
+                Envoyer sur WhatsApp
+              </a>
+              <button
+                type="button"
+                onClick={() => setWhatsappModal(null)}
+                className="w-full py-2 bg-white border border-slate-300 text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Fermer
+              </button>
+            </div>
           </div>
         </div>
       )}

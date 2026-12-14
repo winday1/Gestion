@@ -1,6 +1,24 @@
 export type UserRole = 'drh' | 'president_national' | 'responsable_departement' | 'membre';
 
-export type UserStatus = 'pending_verification' | 'active' | 'suspended' | 'archived';
+export type UserStatus =
+  | 'pending_verification'
+  | 'pending_activation'
+  | 'pending_drh_approval'
+  | 'active'
+  | 'suspended'
+  | 'archived'
+  | 'rejected';
+
+export type InvitationStatus =
+  | 'prepared'
+  | 'sent'
+  | 'accepted_pending_drh'
+  | 'confirmed'
+  | 'rejected'
+  | 'activated'
+  | 'expired'
+  | 'revoked';
+export type InvitationSourceType = 'nomination' | 'member_request' | 'recruitment' | 'manual';
 
 export type MissionStatus = 'a_faire' | 'en_cours' | 'en_attente' | 'terminee' | 'annulee';
 export type MissionPriority = 'basse' | 'moyenne' | 'haute' | 'critique';
@@ -147,6 +165,10 @@ export interface MemberRequest {
   status: MemberRequestStatus;
   drh_comment: string | null;
   invitation_code?: string | null;
+  invitation_status?: InvitationStatus | null;
+  invitation_sent_at?: string | null;
+  invitation_id?: number | null;
+  invitation_expires_at?: string | null;
   reviewed_by_user_id: number | null;
   created_at: string;
   updated_at: string;
@@ -377,8 +399,69 @@ export interface Nomination {
   revoked_at: string | null;
   revoked_reason: string | null;
   reviewed_by_user_id: number | null;
+  invitation_code?: string | null;
+  invitation_status?: InvitationStatus | null;
+  invitation_sent_at?: string | null;
+  invitation_id?: number | null;
+  invitation_expires_at?: string | null;
+  candidate_phone?: string | null;
+  candidate_email?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface InvitationRecord {
+  id: number;
+  user_id: number | null;
+  source_type: InvitationSourceType;
+  source_id: number | null;
+  invitation_code: string;
+  first_name: string;
+  last_name: string;
+  email: string;
+  phone: string;
+  role: 'president_national' | 'responsable_departement' | 'membre';
+  job_title: string | null;
+  country_id: number | null;
+  country_code?: string | null;
+  country_name?: string | null;
+  country_flag?: string | null;
+  department_id: number | null;
+  department_name?: string | null;
+  status: InvitationStatus;
+  expires_at: string;
+  sent_at: string | null;
+  accepted_at?: string | null;
+  reviewed_at?: string | null;
+  activated_at: string | null;
+  candidate_note?: string | null;
+  document_filename?: string | null;
+  document_original_name?: string | null;
+  rejection_reason?: string | null;
+  proposed_by_name?: string | null;
+  proposed_by_role?: string | null;
+  reviewed_by_name?: string | null;
+  supabase_synced?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InvitationPreview {
+  invitation_code: string;
+  first_name: string;
+  last_name: string;
+  email: string;
+  phone: string;
+  role: 'president_national' | 'responsable_departement' | 'membre';
+  job_title: string | null;
+  country_name: string | null;
+  country_flag: string | null;
+  department_name: string | null;
+  proposed_by_name?: string | null;
+  proposed_by_role?: string | null;
+  source_type: InvitationSourceType;
+  expires_at: string;
+  status: InvitationStatus;
 }
 
 export interface NotificationItem {
@@ -441,5 +524,66 @@ export interface FirebasePushConfig {
   messagingSenderId: string;
   appId: string;
   vapidKey: string;
+}
+
+export interface SupabaseSessionTokens {
+  access_token: string;
+  refresh_token: string;
+}
+
+export interface CommunityChannel {
+  country_id: number;
+  country_name: string;
+  country_code: string;
+  flag_emoji: string;
+  status?: string;
+  member_count: number;
+  unread_count: number;
+  last_message?: {
+    id: number;
+    country_id: number;
+    sender_user_id: number | null;
+    sender_name: string;
+    sender_role: UserRole;
+    message_type: 'message' | 'announcement';
+    content: string;
+    created_at: string;
+  } | null;
+  last_message_content?: string | null;
+  last_message_sender?: string | null;
+  last_message_at?: string | null;
+}
+
+export interface CommunityMessage {
+  id: number;
+  local_message_id?: number;
+  country_id: number;
+  country_code?: string | null;
+  country_name?: string | null;
+  sender_user_id: number | null;
+  sender_name: string;
+  sender_role: UserRole;
+  sender_job_title: string | null;
+  sender_photo_filename?: string | null;
+  message_type: 'message' | 'announcement';
+  content: string;
+  supabase_synced?: number;
+  created_at: string;
+}
+
+export interface TeamDirectoryMember {
+  id: number;
+  member_code: string;
+  first_name: string;
+  last_name: string;
+  role: UserRole;
+  job_title: string | null;
+  department_id: number | null;
+  department_name: string | null;
+  country_id: number | null;
+  country_name: string | null;
+  country_flag: string | null;
+  photo_filename: string | null;
+  joined_at: string | null;
 }
 

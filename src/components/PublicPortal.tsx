@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, fileToUploadPayload, LOGO_PATH } from '../lib/api.ts';
-import type { Country, Department, JobOffer, UserProfile } from '../shared/types.ts';
+import type { Country, Department, JobOffer, SupabaseSessionTokens, UserProfile } from '../shared/types.ts';
 import { CountrySelector } from './CountrySelector.tsx';
 
 type AuthModalMode = 'closed' | 'login' | 'register' | 'verify' | 'forgot' | 'reset' | 'bootstrap' | 'activate';
@@ -32,10 +32,18 @@ interface PublicOverviewResponse {
 }
 
 interface Props {
-  onAuthenticated: (token: string, user: UserProfile) => void;
+  onAuthenticated: (token: string, user: UserProfile, supabaseSession?: SupabaseSessionTokens) => void;
+  onGoToActivate?: (token?: string) => void;
+  prefillEmail?: string | null;
+  justActivated?: boolean;
 }
 
-export const PublicPortal: React.FC<Props> = ({ onAuthenticated }) => {
+export const PublicPortal: React.FC<Props> = ({
+  onAuthenticated,
+  onGoToActivate,
+  prefillEmail,
+  justActivated,
+}) => {
   const [overview, setOverview] = useState<PublicOverviewResponse | null>(null);
   const [activeCountries, setActiveCountries] = useState<
     Pick<Country, 'id' | 'name' | 'official_name' | 'code' | 'flag_emoji' | 'dial_code' | 'description'>[]
@@ -144,17 +152,37 @@ export const PublicPortal: React.FC<Props> = ({ onAuthenticated }) => {
     const params = new URLSearchParams(window.location.search);
     const t = params.get('token');
     if (t) {
-      setActivateToken(t);
-      setAuthMode('activate');
+      if (onGoToActivate) {
+        onGoToActivate(t);
+      } else {
+        setActivateToken(t);
+        setAuthMode('activate');
+      }
+      return;
     }
-  }, []);
+    const activatedParam = params.get('activated') === '1' || Boolean(justActivated);
+    const emailParam = params.get('email') || prefillEmail || '';
+    if (activatedParam) {
+      setLoginEmail(emailParam);
+      setAuthSuccess('Votre compte a été confirmé. Connectez-vous pour accéder à votre tableau de bord personnel.');
+      setAuthMode('login');
+    } else if (emailParam) {
+      setLoginEmail(emailParam);
+      setAuthMode('login');
+    }
+  }, [prefillEmail, justActivated]);
 
   const handleActivateAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     setSubmitting(true);
     try {
-      const data = await apiFetch<{ token: string; user: UserProfile; message: string }>('/api/auth/activate-account', {
+      const data = await apiFetch<{
+        activated?: boolean;
+        pendingDrhValidation?: boolean;
+        email?: string;
+        message: string;
+      }>('/api/auth/activate-account', {
         method: 'POST',
         body: JSON.stringify({
           token: activateToken,
@@ -163,9 +191,12 @@ export const PublicPortal: React.FC<Props> = ({ onAuthenticated }) => {
         }),
       });
       setAuthSuccess(data.message);
-      onAuthenticated(data.token, data.user);
+      setLoginEmail(data.email || '');
+      if (data.activated && !data.pendingDrhValidation) {
+        setAuthMode('login');
+      }
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Erreur lors de l’activation du compte.');
+      setAuthError(err instanceof Error ? err.message : 'Erreur lors de l’acceptation de l’invitation.');
     } finally {
       setSubmitting(false);
     }
@@ -185,11 +216,15 @@ export const PublicPortal: React.FC<Props> = ({ onAuthenticated }) => {
     setAuthError(null);
     setSubmitting(true);
     try {
-      const data = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/login', {
+      const data = await apiFetch<{
+        token: string;
+        user: UserProfile;
+        supabaseSession?: SupabaseSessionTokens;
+      }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({ email: loginEmail, password: loginPassword }),
       });
-      onAuthenticated(data.token, data.user);
+      onAuthenticated(data.token, data.user, data.supabaseSession);
     } catch (err) {
       const eObj = err as Error & { needsVerification?: boolean; email?: string };
       if (eObj.needsVerification && eObj.email) {
@@ -450,11 +485,11 @@ export const PublicPortal: React.FC<Props> = ({ onAuthenticated }) => {
               </button>
               <button
                 type="button"
-                onClick={() => openAuth('register')}
+                onClick={() => (onGoToActivate ? onGoToActivate() : openAuth('activate'))}
                 className="inline-flex items-center gap-2 px-5 py-3 bg-white border border-slate-300 hover:border-[#123B66] text-[#123B66] text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
-                <UserPlus className="w-4 h-4" />
-                Créer un compte membre
+                <KeyRound className="w-4 h-4" />
+                Activer mon invitation
               </button>
             </div>
           </div>
@@ -650,7 +685,7 @@ export const PublicPortal: React.FC<Props> = ({ onAuthenticated }) => {
               <Briefcase className="w-8 h-8 text-slate-400 mx-auto mb-3" />
               <p className="font-semibold text-[#123B66]">Aucune campagne ouverte actuellement</p>
               <p className="text-sm text-slate-600 mt-1">
-                Vous pouvez néanmoins créer un compte membre afin que votre profil soit étudié par la DRH.
+                Consultez régulièrement cette page pour découvrir les prochaines campagnes publiées par la Direction des Ressources Humaines.
               </p>
             </div>
           ) : (
@@ -842,14 +877,18 @@ export const PublicPortal: React.FC<Props> = ({ onAuthenticated }) => {
                 >
                   {submitting ? 'Connexion en cours...' : 'Se connecter'}
                 </button>
-                <div className="pt-3 border-t border-slate-200 text-center text-sm text-slate-600">
-                  Nouveau membre ?{' '}
+                <div className="pt-3 border-t border-slate-200 text-center text-xs text-slate-600">
+                  Vous avez reçu un lien d’activation de la DRH ?{' '}
                   <button
                     type="button"
-                    onClick={() => openAuth('register')}
+                    onClick={() => {
+                      setAuthMode('closed');
+                      if (onGoToActivate) onGoToActivate();
+                      else openAuth('activate');
+                    }}
                     className="font-semibold text-[#F28C28] hover:underline cursor-pointer"
                   >
-                    Créer un compte
+                    Activer mon compte
                   </button>
                 </div>
               </form>

@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { BarChart3, Check, Plus, Printer, X } from 'lucide-react';
+import { BarChart3, Check, Download, FileText, Plus, Printer, X } from 'lucide-react';
 import {
   apiFetch,
+  downloadProtectedFile,
   fileToUploadPayload,
   REPORT_STAGE_LABELS,
   REPORT_TYPE_LABELS,
@@ -283,6 +284,22 @@ export const ReportsModule: React.FC<{ currentUser: UserProfile }> = ({ currentU
                   <p className="mt-1">{r.next_actions}</p>
                 </div>
               </div>
+
+              {r.attachment_name && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadProtectedFile(`/api/reports/${r.id}/attachment`, r.attachment_name || 'rapport-doc.pdf')
+                    }
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs text-[#123B66] bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer font-medium"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Pièce jointe : {r.attachment_name}</span>
+                    <Download className="w-3 h-3 text-slate-400 ml-1" />
+                  </button>
+                </div>
+              )}
 
               {canValidateReport(r) && (
                 <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Award,
   Bell,
@@ -13,14 +13,17 @@ import {
   GraduationCap,
   Handshake,
   History,
+  Home,
   LayoutDashboard,
   LogOut,
   Megaphone,
   Menu,
+  MessageSquare,
   Network,
   Search,
   Settings,
   Timer,
+  UserCircle2,
   Users,
   X,
 } from 'lucide-react';
@@ -31,7 +34,7 @@ import {
   showNativeBrowserNotification,
   subscribeForegroundFirebaseMessages,
 } from '../lib/firebasePush.ts';
-import type { NotificationItem, UserProfile } from '../shared/types.ts';
+import type { CommunityMessage, NotificationItem, UserProfile } from '../shared/types.ts';
 import { DashboardView } from './modules/DashboardView.tsx';
 import { MembersModule } from './modules/MembersModule.tsx';
 import { CountriesModule, DepartmentsModule } from './modules/CountriesAndDeptsModule.tsx';
@@ -39,6 +42,11 @@ import { RecruitmentModule } from './modules/RecruitmentModule.tsx';
 import { MissionsModule } from './modules/MissionsModule.tsx';
 import { ReportsModule } from './modules/ReportsModule.tsx';
 import { CountdownsView } from './modules/CountdownsModule.tsx';
+import { CommunityModule } from './modules/CommunityModule.tsx';
+import {
+  NotificationsCenterView,
+  TeamDirectoryView,
+} from './modules/TeamAndNotificationsModules.tsx';
 import {
   AnnouncementsView,
   DocumentsView,
@@ -64,14 +72,17 @@ interface NavItem {
   id: string;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
+  badge?: number;
 }
 
 export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }) => {
   const [activeModule, setActiveModule] = useState<string>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Notifications & Real-time Push
+  // Notifications, Communities & Real-time Push
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [unreadCommunityCount, setUnreadCommunityCount] = useState<number>(0);
+  const [liveCommunityMessage, setLiveCommunityMessage] = useState<CommunityMessage | null>(null);
   const [notifOpen, setNotifOpen] = useState(false);
   const [liveToast, setLiveToast] = useState<{ title: string; body: string; linkModule?: string } | null>(null);
   const [pushPerm, setPushPerm] = useState<NotificationPermission>(() =>
@@ -86,18 +97,28 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
   >([]);
   const [searchOpen, setSearchOpen] = useState(false);
 
-  const loadNotifications = async () => {
+  const loadNotifications = useCallback(async () => {
     try {
       const res = await apiFetch<{ notifications: NotificationItem[] }>('/api/notifications');
       setNotifications(res.notifications);
     } catch {
       // ignore transient
     }
-  };
+  }, []);
+
+  const loadCommunityUnread = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ totalUnread: number }>('/api/communities');
+      setUnreadCommunityCount(res.totalUnread || 0);
+    } catch {
+      // ignore transient
+    }
+  }, []);
 
   useEffect(() => {
     void loadNotifications();
-  }, [activeModule]);
+    void loadCommunityUnread();
+  }, [activeModule, loadNotifications, loadCommunityUnread]);
 
   useEffect(() => {
     const triggerAlert = (title: string, body: string, linkModule?: string, tag?: string) => {
@@ -109,9 +130,19 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
       }, 6000);
     };
 
-    const disconnectSse = connectNotificationStream((evt) => {
-      triggerAlert(evt.title, evt.message, evt.linkModule, `mygestion-${evt.id}`);
-    });
+    const disconnectSse = connectNotificationStream(
+      (evt) => {
+        triggerAlert(evt.title, evt.message, evt.linkModule, `mygestion-${evt.id}`);
+      },
+      (rawMsg) => {
+        const msg = rawMsg as CommunityMessage | null;
+        if (!msg || !msg.id) return;
+        setLiveCommunityMessage(msg);
+        if (msg.sender_user_id !== user.id) {
+          void loadCommunityUnread();
+        }
+      }
+    );
 
     let unsubFcm: (() => void) | null = null;
     void subscribeForegroundFirebaseMessages((payload) => {
@@ -124,7 +155,7 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
       disconnectSse();
       if (unsubFcm) unsubFcm();
     };
-  }, [user.id]);
+  }, [user.id, loadNotifications, loadCommunityUnread]);
 
   const handleQuickEnablePush = async () => {
     setPushNotice(null);
@@ -165,7 +196,7 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
       await loadNotifications();
     }
     if (n.link_module) {
-      setActiveModule(n.link_module);
+      navigateSafe(n.link_module);
       setNotifOpen(false);
     }
   };
@@ -175,19 +206,22 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
     await loadNotifications();
   };
 
-  // Build role-adapted menu
+  // Build role-adapted sidebar menu
   const isPartenariats = (user.department_name || '').toLowerCase().includes('partenariat');
   const navItems: NavItem[] = [
     { id: 'dashboard', label: 'Tableau de bord', icon: LayoutDashboard },
-  ];
-
-  if (user.role !== 'membre') {
-    navItems.push({
+    { id: 'community', label: 'Communauté', icon: MessageSquare, badge: unreadCommunityCount },
+    {
       id: 'members',
-      label: user.role === 'responsable_departement' ? 'Mon équipe' : 'Membres',
+      label:
+        user.role === 'membre'
+          ? 'Équipe'
+          : user.role === 'responsable_departement'
+            ? 'Mon équipe'
+            : 'Membres',
       icon: Users,
-    });
-  }
+    },
+  ];
 
   if (user.role === 'drh' || user.role === 'president_national') {
     navItems.push({
@@ -225,6 +259,7 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
     { id: 'countdowns', label: 'Comptes à rebours', icon: Timer },
     { id: 'documents', label: 'Documents', icon: FileArchive },
     { id: 'announcements', label: 'Annonces', icon: Megaphone },
+    { id: 'notifications', label: 'Notifications', icon: Bell, badge: unreadCount },
     { id: 'orgchart', label: 'Organigramme', icon: Network }
   );
 
@@ -236,14 +271,57 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
     navItems.push({ id: 'audit', label: 'Historique', icon: History });
   }
 
-  navItems.push({ id: 'settings', label: 'Paramètres', icon: Settings });
+  navItems.push({ id: 'settings', label: 'Profil & Paramètres', icon: Settings });
+
+  const allowedModuleIds = new Set(navItems.map((item) => item.id));
+  const safeActiveModule = allowedModuleIds.has(activeModule) ? activeModule : 'dashboard';
+
+  const navigateSafe = (targetModule: string) => {
+    if (allowedModuleIds.has(targetModule)) {
+      setActiveModule(targetModule);
+    } else {
+      setActiveModule('dashboard');
+    }
+  };
+
+  useEffect(() => {
+    if (!allowedModuleIds.has(activeModule)) {
+      setActiveModule('dashboard');
+    }
+  }, [user.role, user.department_id, user.country_id]);
+
+  // 5 core bottom navigation tabs (present across ALL user spaces)
+  const bottomTabs: {
+    id: string;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badge: number;
+  }[] = [
+    { id: 'dashboard', label: 'Accueil', icon: Home, badge: 0 },
+    { id: 'community', label: 'Communauté', icon: MessageSquare, badge: unreadCommunityCount },
+    { id: 'members', label: 'Équipe', icon: Users, badge: 0 },
+    { id: 'notifications', label: 'Notifications', icon: Bell, badge: unreadCount },
+    { id: 'settings', label: 'Profil', icon: UserCircle2, badge: 0 },
+  ];
 
   const renderModule = () => {
-    switch (activeModule) {
+    switch (safeActiveModule) {
       case 'dashboard':
-        return <DashboardView user={user} onNavigate={setActiveModule} />;
+        return <DashboardView user={user} onNavigate={navigateSafe} />;
+      case 'community':
+        return (
+          <CommunityModule
+            currentUser={user}
+            liveIncomingMessage={liveCommunityMessage}
+            onCommunityRead={() => void loadCommunityUnread()}
+          />
+        );
       case 'members':
-        return <MembersModule currentUser={user} />;
+        return user.role === 'membre' ? (
+          <TeamDirectoryView currentUser={user} onOpenCommunity={() => navigateSafe('community')} />
+        ) : (
+          <MembersModule currentUser={user} />
+        );
       case 'countries':
         return <CountriesModule currentUser={user} />;
       case 'departments':
@@ -263,11 +341,24 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
       case 'meetings':
         return <MeetingsView currentUser={user} />;
       case 'countdowns':
-        return <CountdownsView currentUser={user} onNavigate={setActiveModule} />;
+        return <CountdownsView currentUser={user} onNavigate={navigateSafe} />;
       case 'documents':
         return <DocumentsView currentUser={user} />;
       case 'announcements':
         return <AnnouncementsView currentUser={user} />;
+      case 'notifications':
+        return (
+          <NotificationsCenterView
+            notifications={notifications}
+            unreadCount={unreadCount}
+            pushPerm={pushPerm}
+            pushNotice={pushNotice}
+            onMarkRead={(n) => void markNotifRead(n)}
+            onMarkAllRead={() => void markAllRead()}
+            onEnablePush={() => void handleQuickEnablePush()}
+            onNavigate={navigateSafe}
+          />
+        );
       case 'orgchart':
         return <OrgChartView />;
       case 'nominations':
@@ -277,7 +368,7 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
       case 'settings':
         return <SettingsView currentUser={user} onProfileUpdated={onUserChange} />;
       default:
-        return <DashboardView user={user} onNavigate={setActiveModule} />;
+        return <DashboardView user={user} onNavigate={navigateSafe} />;
     }
   };
 
@@ -303,7 +394,7 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
       <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-0.5">
         {navItems.map((item) => {
           const Icon = item.icon;
-          const active = activeModule === item.id;
+          const active = safeActiveModule === item.id;
           return (
             <button
               key={item.id}
@@ -312,14 +403,25 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
                 setActiveModule(item.id);
                 setMobileMenuOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2 text-xs font-medium rounded-lg transition-colors cursor-pointer text-left ${
+              className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-xs font-medium rounded-lg transition-colors cursor-pointer text-left ${
                 active
                   ? 'bg-[#F28C28] text-white font-semibold'
                   : 'text-slate-200 hover:bg-white/10 hover:text-white'
               }`}
             >
-              <Icon className="w-4 h-4 shrink-0" />
-              <span className="truncate">{item.label}</span>
+              <span className="flex items-center gap-3 min-w-0">
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </span>
+              {item.badge && item.badge > 0 ? (
+                <span
+                  className={`min-w-[18px] h-[18px] px-1 text-[10px] font-bold rounded-full flex items-center justify-center tabular-nums shrink-0 ${
+                    active ? 'bg-white text-[#F28C28]' : 'bg-[#F28C28] text-white'
+                  }`}
+                >
+                  {item.badge > 99 ? '99+' : item.badge}
+                </span>
+              ) : null}
             </button>
           );
         })}
@@ -384,7 +486,7 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
                       key={`${r.type}-${r.id}`}
                       type="button"
                       onClick={() => {
-                        setActiveModule(r.module);
+                        navigateSafe(r.module);
                         setSearchOpen(false);
                         setSearchQuery('');
                       }}
@@ -421,15 +523,27 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
                 <div className="absolute right-0 mt-2 w-80 bg-white border border-slate-200 rounded-xl shadow-xl z-40 overflow-hidden">
                   <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
                     <span className="text-xs font-bold text-[#123B66]">Notifications</span>
-                    {unreadCount > 0 && (
+                    <div className="flex items-center gap-3">
+                      {unreadCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={markAllRead}
+                          className="text-xs text-[#F28C28] hover:underline cursor-pointer"
+                        >
+                          Tout marquer lu
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={markAllRead}
-                        className="text-xs text-[#F28C28] hover:underline cursor-pointer"
+                        onClick={() => {
+                          setNotifOpen(false);
+                          navigateSafe('notifications');
+                        }}
+                        className="text-xs font-semibold text-[#123B66] hover:underline cursor-pointer"
                       >
-                        Tout marquer lu
+                        Ouvrir
                       </button>
-                    )}
+                    </div>
                   </div>
                   {pushPerm !== 'granted' && (
                     <div className="px-4 py-2.5 bg-[#123B66]/5 border-b border-slate-200 flex items-center justify-between gap-2">
@@ -488,7 +602,7 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
         </header>
 
         {liveToast && (
-          <div className="fixed bottom-5 right-5 z-50 max-w-sm bg-[#123B66] text-white border border-white/15 rounded-xl shadow-xl p-4 flex items-start gap-3 no-print">
+          <div className="fixed bottom-20 lg:bottom-16 right-4 sm:right-6 z-40 max-w-sm bg-[#123B66] text-white border border-white/15 rounded-xl shadow-xl p-4 flex items-start gap-3 no-print">
             <Bell className="w-5 h-5 text-[#F28C28] shrink-0 mt-0.5" />
             <div className="min-w-0 flex-1">
               <p className="text-xs font-bold">{liveToast.title}</p>
@@ -497,7 +611,7 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
                 <button
                   type="button"
                   onClick={() => {
-                    setActiveModule(liveToast.linkModule!);
+                    navigateSafe(liveToast.linkModule!);
                     setLiveToast(null);
                   }}
                   className="mt-2 text-xs font-semibold text-[#F28C28] hover:underline cursor-pointer"
@@ -517,7 +631,80 @@ export const WorkspaceShell: React.FC<Props> = ({ user, onUserChange, onLogout }
           </div>
         )}
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">{renderModule()}</main>
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-24 lg:pb-20 max-w-7xl w-full mx-auto">
+          {renderModule()}
+        </main>
+
+        {/* Fixed Bottom Navigation Bar (5 Tabs across ALL User Roles) */}
+        <nav
+          aria-label="Navigation rapide inférieure"
+          className="fixed bottom-0 left-0 lg:left-64 right-0 z-30 bg-white/95 backdrop-blur-sm border-t border-slate-200 shadow-[0_-4px_18px_rgba(15,23,42,0.06)] no-print"
+        >
+          {/* Mobile / Tablet Compact 5-Column Bar */}
+          <div className="h-16 grid grid-cols-5 lg:hidden">
+            {bottomTabs.map((item) => {
+              const Icon = item.icon;
+              const isActive = safeActiveModule === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => navigateSafe(item.id)}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`relative flex flex-col items-center justify-center gap-0.5 px-1 transition-colors cursor-pointer ${
+                    isActive
+                      ? 'text-[#F28C28] font-semibold'
+                      : 'text-slate-500 hover:text-[#123B66]'
+                  }`}
+                >
+                  {isActive && (
+                    <span className="absolute top-0 inset-x-4 h-0.5 rounded-b-full bg-[#F28C28]" />
+                  )}
+                  <span className="relative inline-flex items-center justify-center">
+                    <Icon className="w-5 h-5" />
+                    {item.badge > 0 && (
+                      <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 bg-[#F28C28] text-white text-[10px] font-bold rounded-full flex items-center justify-center tabular-nums">
+                        {item.badge > 99 ? '99+' : item.badge}
+                      </span>
+                    )}
+                  </span>
+                  <span className="text-[11px] leading-tight truncate max-w-full whitespace-nowrap">
+                    {item.label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Desktop Workspace-Adapted Bottom Navigation */}
+          <div className="hidden lg:flex h-14 max-w-4xl mx-auto px-6 items-center justify-between gap-2">
+            {bottomTabs.map((item) => {
+              const Icon = item.icon;
+              const isActive = safeActiveModule === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => navigateSafe(item.id)}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`relative flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    isActive
+                      ? 'bg-[#F28C28]/12 text-[#F28C28]'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-[#123B66]'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{item.label}</span>
+                  {item.badge > 0 && (
+                    <span className="min-w-[18px] h-[18px] px-1 bg-[#F28C28] text-white text-[10px] font-bold rounded-full flex items-center justify-center tabular-nums">
+                      {item.badge > 99 ? '99+' : item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </nav>
       </div>
     </div>
   );

@@ -64,7 +64,8 @@ db.exec(`
     department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
     role TEXT NOT NULL DEFAULT 'membre' CHECK (role IN ('drh', 'president_national', 'responsable_departement', 'membre')),
     job_title TEXT,
-    status TEXT NOT NULL DEFAULT 'pending_verification' CHECK (status IN ('pending_verification', 'active', 'suspended', 'archived')),
+    status TEXT NOT NULL DEFAULT 'pending_verification' CHECK (status IN ('pending_verification', 'pending_activation', 'pending_drh_approval', 'active', 'suspended', 'archived', 'rejected')),
+    supabase_user_id TEXT,
     password_hash TEXT NOT NULL,
     password_salt TEXT NOT NULL,
     email_verified INTEGER NOT NULL DEFAULT 0,
@@ -355,6 +356,60 @@ db.exec(`
     created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+
+  CREATE TABLE IF NOT EXISTS invitations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    source_type TEXT NOT NULL CHECK (source_type IN ('nomination', 'member_request', 'recruitment', 'manual')),
+    source_id INTEGER,
+    invitation_code TEXT NOT NULL UNIQUE,
+    token_hash TEXT UNIQUE,
+    first_name TEXT NOT NULL,
+    last_name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('president_national', 'responsable_departement', 'membre')),
+    job_title TEXT,
+    country_id INTEGER REFERENCES countries(id) ON DELETE SET NULL,
+    country_code TEXT,
+    department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'prepared' CHECK (status IN ('prepared', 'sent', 'accepted_pending_drh', 'confirmed', 'rejected', 'activated', 'expired', 'revoked')),
+    expires_at TEXT NOT NULL,
+    sent_at TEXT,
+    accepted_at TEXT,
+    reviewed_at TEXT,
+    reviewed_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    rejection_reason TEXT,
+    candidate_note TEXT,
+    document_filename TEXT,
+    document_original_name TEXT,
+    document_mime_type TEXT,
+    supabase_synced INTEGER NOT NULL DEFAULT 0,
+    activated_at TEXT,
+    created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS community_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    country_id INTEGER NOT NULL REFERENCES countries(id) ON DELETE CASCADE,
+    sender_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    message_type TEXT NOT NULL DEFAULT 'message' CHECK (message_type IN ('message', 'announcement')),
+    content TEXT NOT NULL,
+    supabase_synced INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_community_messages_country_created
+    ON community_messages (country_id, created_at DESC, id DESC);
+
+  CREATE TABLE IF NOT EXISTS community_reads (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    country_id INTEGER NOT NULL REFERENCES countries(id) ON DELETE CASCADE,
+    last_read_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, country_id)
+  );
 `);
 
 function getExistingColumns(tableName: string): Set<string> {
@@ -363,7 +418,66 @@ function getExistingColumns(tableName: string): Set<string> {
 }
 
 function applyV2Migrations() {
-  // 1. Inspect users columns
+  // 1. Inspect users columns & CHECK constraint for pending_activation
+  const userTableMeta = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+    .get() as { sql: string } | undefined;
+
+  if (userTableMeta && !userTableMeta.sql.includes("'pending_activation'")) {
+    const existingCols = Array.from(getExistingColumns('users'));
+    const hasCountryCode = existingCols.includes('country_code');
+    const hasPhoto = existingCols.includes('photo_filename');
+    const hasJoinedAt = existingCols.includes('joined_at');
+
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec(`
+      BEGIN TRANSACTION;
+      CREATE TABLE users_v3 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        member_code TEXT NOT NULL UNIQUE,
+        first_name TEXT NOT NULL,
+        last_name TEXT NOT NULL,
+        email TEXT NOT NULL UNIQUE,
+        phone TEXT NOT NULL,
+        country_id INTEGER REFERENCES countries(id) ON DELETE SET NULL,
+        country_code TEXT,
+        department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+        role TEXT NOT NULL DEFAULT 'membre' CHECK (role IN ('drh', 'president_national', 'responsable_departement', 'membre')),
+        job_title TEXT,
+        status TEXT NOT NULL DEFAULT 'pending_verification' CHECK (status IN ('pending_verification', 'pending_activation', 'active', 'suspended', 'archived')),
+        photo_filename TEXT,
+        joined_at TEXT,
+        password_hash TEXT NOT NULL,
+        password_salt TEXT NOT NULL,
+        email_verified INTEGER NOT NULL DEFAULT 0,
+        verification_code_hash TEXT,
+        verification_expires_at TEXT,
+        reset_code_hash TEXT,
+        reset_expires_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO users_v3 (
+        id, member_code, first_name, last_name, email, phone, country_id, country_code, department_id,
+        role, job_title, status, photo_filename, joined_at, password_hash, password_salt, email_verified,
+        verification_code_hash, verification_expires_at, reset_code_hash, reset_expires_at, created_at, updated_at
+      )
+      SELECT
+        id, member_code, first_name, last_name, email, phone, country_id,
+        ${hasCountryCode ? 'country_code' : 'NULL'},
+        department_id, role, job_title, status,
+        ${hasPhoto ? 'photo_filename' : 'NULL'},
+        ${hasJoinedAt ? 'joined_at' : 'substr(created_at, 1, 10)'},
+        password_hash, password_salt, email_verified,
+        verification_code_hash, verification_expires_at, reset_code_hash, reset_expires_at, created_at, updated_at
+      FROM users;
+      DROP TABLE users;
+      ALTER TABLE users_v3 RENAME TO users;
+      COMMIT;
+    `);
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+
   const userCols = getExistingColumns('users');
   if (!userCols.has('photo_filename')) {
     db.exec('ALTER TABLE users ADD COLUMN photo_filename TEXT;');
@@ -371,6 +485,146 @@ function applyV2Migrations() {
   if (!userCols.has('joined_at')) {
     db.exec('ALTER TABLE users ADD COLUMN joined_at TEXT;');
     db.exec("UPDATE users SET joined_at = substr(created_at, 1, 10) WHERE joined_at IS NULL;");
+  }
+  if (!userCols.has('supabase_user_id')) {
+    db.exec('ALTER TABLE users ADD COLUMN supabase_user_id TEXT;');
+  }
+
+  // 1b. Non-destructive V4 migration for users: support pending_drh_approval & rejected
+  const userTableMetaV4 = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+    .get() as { sql: string } | undefined;
+
+  if (userTableMetaV4 && !userTableMetaV4.sql.includes("'pending_drh_approval'")) {
+    const existingCols = getExistingColumns('users');
+    const hasCountryCode = existingCols.has('country_code');
+    const hasPhoto = existingCols.has('photo_filename');
+    const hasJoinedAt = existingCols.has('joined_at');
+    const hasSupUid = existingCols.has('supabase_user_id');
+
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec(`
+      BEGIN TRANSACTION;
+      CREATE TABLE users_v4 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        member_code TEXT NOT NULL UNIQUE,
+        first_name TEXT NOT NULL,
+        last_name TEXT NOT NULL,
+        email TEXT NOT NULL UNIQUE,
+        phone TEXT NOT NULL,
+        country_id INTEGER REFERENCES countries(id) ON DELETE SET NULL,
+        country_code TEXT,
+        department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+        role TEXT NOT NULL DEFAULT 'membre' CHECK (role IN ('drh', 'president_national', 'responsable_departement', 'membre')),
+        job_title TEXT,
+        status TEXT NOT NULL DEFAULT 'pending_verification' CHECK (status IN ('pending_verification', 'pending_activation', 'pending_drh_approval', 'active', 'suspended', 'archived', 'rejected')),
+        supabase_user_id TEXT,
+        photo_filename TEXT,
+        joined_at TEXT,
+        password_hash TEXT NOT NULL,
+        password_salt TEXT NOT NULL,
+        email_verified INTEGER NOT NULL DEFAULT 0,
+        verification_code_hash TEXT,
+        verification_expires_at TEXT,
+        reset_code_hash TEXT,
+        reset_expires_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO users_v4 (
+        id, member_code, first_name, last_name, email, phone, country_id, country_code, department_id,
+        role, job_title, status, supabase_user_id, photo_filename, joined_at, password_hash, password_salt, email_verified,
+        verification_code_hash, verification_expires_at, reset_code_hash, reset_expires_at, created_at, updated_at
+      )
+      SELECT
+        id, member_code, first_name, last_name, email, phone, country_id,
+        ${hasCountryCode ? 'country_code' : 'NULL'},
+        department_id, role, job_title, status,
+        ${hasSupUid ? 'supabase_user_id' : 'NULL'},
+        ${hasPhoto ? 'photo_filename' : 'NULL'},
+        ${hasJoinedAt ? 'joined_at' : 'substr(created_at, 1, 10)'},
+        password_hash, password_salt, email_verified,
+        verification_code_hash, verification_expires_at, reset_code_hash, reset_expires_at, created_at, updated_at
+      FROM users;
+      DROP TABLE users;
+      ALTER TABLE users_v4 RENAME TO users;
+      COMMIT;
+    `);
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+
+  // 1c. Non-destructive V2 migration for invitations: accepted_pending_drh, confirmed, rejected & candidate dossier fields
+  const invTableMeta = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'invitations'")
+    .get() as { sql: string } | undefined;
+
+  if (invTableMeta && !invTableMeta.sql.includes("'accepted_pending_drh'")) {
+    const invCols = getExistingColumns('invitations');
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec(`
+      BEGIN TRANSACTION;
+      CREATE TABLE invitations_v2 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        source_type TEXT NOT NULL CHECK (source_type IN ('nomination', 'member_request', 'recruitment', 'manual')),
+        source_id INTEGER,
+        invitation_code TEXT NOT NULL UNIQUE,
+        token_hash TEXT UNIQUE,
+        first_name TEXT NOT NULL,
+        last_name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('president_national', 'responsable_departement', 'membre')),
+        job_title TEXT,
+        country_id INTEGER REFERENCES countries(id) ON DELETE SET NULL,
+        country_code TEXT,
+        department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+        status TEXT NOT NULL DEFAULT 'prepared' CHECK (status IN ('prepared', 'sent', 'accepted_pending_drh', 'confirmed', 'rejected', 'activated', 'expired', 'revoked')),
+        expires_at TEXT NOT NULL,
+        sent_at TEXT,
+        accepted_at TEXT,
+        reviewed_at TEXT,
+        reviewed_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        rejection_reason TEXT,
+        candidate_note TEXT,
+        document_filename TEXT,
+        document_original_name TEXT,
+        document_mime_type TEXT,
+        supabase_synced INTEGER NOT NULL DEFAULT 0,
+        activated_at TEXT,
+        created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO invitations_v2 (
+        id, user_id, source_type, source_id, invitation_code, token_hash,
+        first_name, last_name, email, phone, role, job_title,
+        country_id, country_code, department_id, status, expires_at,
+        sent_at, accepted_at, reviewed_at, reviewed_by_user_id, rejection_reason,
+        candidate_note, document_filename, document_original_name, document_mime_type, supabase_synced,
+        activated_at, created_by_user_id, created_at, updated_at
+      )
+      SELECT
+        id, user_id, source_type, source_id, invitation_code, token_hash,
+        first_name, last_name, email, phone, role, job_title,
+        country_id, country_code, department_id, status, expires_at,
+        sent_at,
+        ${invCols.has('accepted_at') ? 'accepted_at' : 'NULL'},
+        ${invCols.has('reviewed_at') ? 'reviewed_at' : 'NULL'},
+        ${invCols.has('reviewed_by_user_id') ? 'reviewed_by_user_id' : 'NULL'},
+        ${invCols.has('rejection_reason') ? 'rejection_reason' : 'NULL'},
+        ${invCols.has('candidate_note') ? 'candidate_note' : 'NULL'},
+        ${invCols.has('document_filename') ? 'document_filename' : 'NULL'},
+        ${invCols.has('document_original_name') ? 'document_original_name' : 'NULL'},
+        ${invCols.has('document_mime_type') ? 'document_mime_type' : 'NULL'},
+        ${invCols.has('supabase_synced') ? 'supabase_synced' : '0'},
+        activated_at, created_by_user_id, created_at, updated_at
+      FROM invitations;
+      DROP TABLE invitations;
+      ALTER TABLE invitations_v2 RENAME TO invitations;
+      COMMIT;
+    `);
+    db.exec('PRAGMA foreign_keys = ON;');
   }
 
   // 2. Inspect departments columns
@@ -435,6 +689,10 @@ function applyV2Migrations() {
         nomination_date TEXT,
         mission_letter_ref TEXT,
         mission_letter_body TEXT,
+        invitation_code TEXT,
+        invitation_status TEXT NOT NULL DEFAULT 'prepared' CHECK (invitation_status IN ('prepared', 'sent', 'activated')),
+        invitation_token_hash TEXT,
+        invitation_sent_at TEXT,
         proposed_by_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         status TEXT NOT NULL DEFAULT 'proposee' CHECK (status IN ('proposee', 'validee', 'refusee', 'revoquee')),
         revoked_at TEXT,
@@ -446,6 +704,7 @@ function applyV2Migrations() {
       INSERT INTO nominations_v2 (
         id, candidate_user_id, nomination_category, proposed_role, country_id, department_id, job_title,
         justification, responsibilities, mandate_duration, nomination_date, mission_letter_ref, mission_letter_body,
+        invitation_code, invitation_status, invitation_token_hash, invitation_sent_at,
         proposed_by_user_id, status, reviewed_by_user_id, created_at, updated_at
       )
       SELECT
@@ -462,6 +721,10 @@ function applyV2Migrations() {
         substr(created_at, 1, 10),
         mission_letter_ref,
         mission_letter_body,
+        invitation_code,
+        COALESCE(invitation_status, 'prepared'),
+        invitation_token_hash,
+        invitation_sent_at,
         proposed_by_user_id,
         status,
         reviewed_by_user_id,
@@ -530,19 +793,24 @@ function syncWorldCountriesAndCleanLegacySeed() {
         status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'correction_requested')),
         drh_comment TEXT,
         invitation_code TEXT,
+        invitation_status TEXT NOT NULL DEFAULT 'prepared' CHECK (invitation_status IN ('prepared', 'sent', 'activated')),
+        invitation_token_hash TEXT,
+        invitation_sent_at TEXT,
         reviewed_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
       INSERT INTO member_requests_v2 (
         id, first_name, last_name, email, phone, country_id, country_code, department_id, proposed_role, job_title,
-        motivation, requested_by_user_id, status, drh_comment, invitation_code, reviewed_by_user_id, created_at, updated_at
+        motivation, requested_by_user_id, status, drh_comment, invitation_code, invitation_status, invitation_token_hash, invitation_sent_at,
+        reviewed_by_user_id, created_at, updated_at
       )
       SELECT
         mr.id, mr.first_name, mr.last_name, mr.email, mr.phone, mr.country_id,
         (SELECT c.code FROM countries c WHERE c.id = mr.country_id),
         mr.department_id, mr.proposed_role, mr.job_title, mr.motivation, mr.requested_by_user_id, mr.status,
-        mr.drh_comment, mr.invitation_code, mr.reviewed_by_user_id, mr.created_at, mr.updated_at
+        mr.drh_comment, mr.invitation_code, COALESCE(mr.invitation_status, 'prepared'), mr.invitation_token_hash, mr.invitation_sent_at,
+        mr.reviewed_by_user_id, mr.created_at, mr.updated_at
       FROM member_requests mr;
       DROP TABLE member_requests;
       ALTER TABLE member_requests_v2 RENAME TO member_requests;
@@ -645,25 +913,22 @@ applyV2Migrations();
 syncWorldCountriesAndCleanLegacySeed();
 
 function seedReferenceData() {
-  const deptCount = (db.prepare('SELECT COUNT(*) as count FROM departments').get() as { count: number }).count;
-  if (deptCount === 0) {
-    const defaultDepts = [
-      ['Technologie', 'technologie', 'Architecture numérique, plateformes applicatives, cybersécurité et innovation technique.', 1],
-      ['Communication', 'communication', 'Identité institutionnelle, relations presse, communication digitale et éditoriale.', 1],
-      ['Partenariats', 'partenariats', 'Développement des alliances stratégiques, mécénat et relations institutionnelles.', 1],
-      ['Formations', 'formations', 'Ingénierie pédagogique, renforcement des capacités et programme iDEVENIR ACADEMY.', 1],
-      ['Incubation', 'incubation', 'Accompagnement des porteurs de projets, mentorat et structuration entrepreneuriale.', 1],
-      ['Ressources humaines', 'ressources-humaines', 'Recrutement, intégration, nominations, suivi des talents et gouvernance RH.', 1],
-      ['Secrétariat général', 'secretariat-general', 'Administration statutaire, procès-verbaux, conformité et archives officielles.', 1],
-      ['Opérations', 'operations', 'Coordination terrain, exécution des programmes nationaux et logistique opérationnelle.', 1],
-    ] as const;
+  const defaultDepts = [
+    ['Technologie', 'technologie', 'Architecture numérique, plateformes applicatives, cybersécurité et innovation technique.', 1],
+    ['Communication', 'communication', 'Identité institutionnelle, relations presse, communication digitale et éditoriale.', 1],
+    ['Partenariats', 'partenariats', 'Développement des alliances stratégiques, mécénat et relations institutionnelles.', 1],
+    ['Formations', 'formations', 'Ingénierie pédagogique, renforcement des capacités et programme iDEVENIR ACADEMY.', 1],
+    ['Incubation', 'incubation', 'Accompagnement des porteurs de projets, mentorat et structuration entrepreneuriale.', 1],
+    ['Ressources humaines', 'ressources-humaines', 'Recrutement, intégration, nominations, suivi des talents et gouvernance RH.', 1],
+    ['Secrétariat général', 'secretariat-general', 'Administration statutaire, procès-verbaux, conformité et archives officielles.', 1],
+    ['Opérations', 'operations', 'Coordination terrain, exécution des programmes nationaux et logistique opérationnelle.', 1],
+  ] as const;
 
-    const insertDept = db.prepare(
-      'INSERT INTO departments (name, slug, description, is_default) VALUES (?, ?, ?, ?)'
-    );
-    for (const d of defaultDepts) {
-      insertDept.run(d[0], d[1], d[2], d[3]);
-    }
+  const insertDept = db.prepare(
+    'INSERT OR IGNORE INTO departments (name, slug, description, is_default) VALUES (?, ?, ?, ?)'
+  );
+  for (const d of defaultDepts) {
+    insertDept.run(d[0], d[1], d[2], d[3]);
   }
 }
 

@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/((?!api/|firebase-messaging-sw\\.js|vendor/).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

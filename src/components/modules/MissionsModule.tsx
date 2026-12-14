@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Plus, Upload, X } from 'lucide-react';
+import { CheckCircle2, Download, FileText, Plus, Upload, X } from 'lucide-react';
 import {
   apiFetch,
+  downloadProtectedFile,
   fileToUploadPayload,
   MISSION_PRIORITY_LABELS,
   MISSION_STATUS_LABELS,
@@ -230,6 +231,22 @@ export const MissionsModule: React.FC<{ currentUser: UserProfile }> = ({ current
                 <p className="text-xs text-slate-600">
                   <strong>Résultat attendu :</strong> {m.expected_result}
                 </p>
+
+                {m.attachment_name && (
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadProtectedFile(`/api/missions/${m.id}/attachment`, m.attachment_name || 'mission-doc.pdf')
+                      }
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs text-[#123B66] bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer font-medium"
+                    >
+                      <FileText className="w-3.5 h-3.5 text-slate-500" />
+                      <span>{m.attachment_name}</span>
+                      <Download className="w-3 h-3 text-slate-400 ml-1" />
+                    </button>
+                  </div>
+                )}
 
                 <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3 text-xs">
                   <div className="text-slate-600">

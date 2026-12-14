@@ -20,6 +20,8 @@ interface Props {
 interface DashboardPayload {
   role: UserProfile['role'];
   unassigned?: boolean;
+  departmentName?: string;
+  countryName?: string | null;
   kpis: Record<string, number>;
   countryBreakdown?: {
     id: number;
@@ -170,6 +172,15 @@ export const DashboardView: React.FC<Props> = ({ user, onNavigate }) => {
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            {(k.pendingAcceptedInvitations ?? 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => onNavigate('members')}
+                className="px-4 py-2 text-xs font-semibold bg-emerald-700 text-white rounded-lg hover:bg-emerald-800 cursor-pointer whitespace-nowrap"
+              >
+                Invitations acceptées ({k.pendingAcceptedInvitations})
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onNavigate('members')}
@@ -192,7 +203,7 @@ export const DashboardView: React.FC<Props> = ({ user, onNavigate }) => {
             <p className="text-xs font-medium text-slate-500">Membres actifs</p>
             <p className="mt-2 text-3xl font-bold text-[#123B66] tabular-nums font-display">{k.membersTotal ?? 0}</p>
             <p className="mt-1 text-xs text-slate-500 tabular-nums">
-              {k.pendingRequests ?? 0} demande(s) d’intégration
+              {k.pendingRequests ?? 0} demande(s) · {k.pendingAcceptedInvitations ?? 0} acceptée(s)
             </p>
           </div>
           <div className="bg-white border border-slate-200 rounded-lg p-5">
@@ -210,10 +221,10 @@ export const DashboardView: React.FC<Props> = ({ user, onNavigate }) => {
           <div className="bg-white border border-slate-200 rounded-lg p-5">
             <p className="text-xs font-medium text-slate-500">Validations DRH en attente</p>
             <p className="mt-2 text-3xl font-bold text-[#F28C28] tabular-nums font-display">
-              {(k.pendingReports ?? 0) + (k.pendingNominations ?? 0)}
+              {(k.pendingReports ?? 0) + (k.pendingNominations ?? 0) + (k.pendingAcceptedInvitations ?? 0)}
             </p>
             <p className="mt-1 text-xs text-slate-500 tabular-nums">
-              {k.pendingReports ?? 0} rapport(s) · {k.pendingNominations ?? 0} nomination(s)
+              {k.pendingAcceptedInvitations ?? 0} intégration(s) · {k.pendingReports ?? 0} rapport(s) · {k.pendingNominations ?? 0} nomination(s)
             </p>
           </div>
         </div>
@@ -315,7 +326,7 @@ export const DashboardView: React.FC<Props> = ({ user, onNavigate }) => {
               onClick={() => onNavigate('members')}
               className="px-4 py-2 text-xs font-semibold bg-[#123B66] text-white rounded-lg hover:bg-[#0D2C4D] cursor-pointer"
             >
-              Ajouter un membre
+              Inviter sur WhatsApp
             </button>
             <button
               type="button"
@@ -421,18 +432,30 @@ export const DashboardView: React.FC<Props> = ({ user, onNavigate }) => {
   // --- 3. RESPONSABLE DE DÉPARTEMENT DASHBOARD ---
   if (user.role === 'responsable_departement') {
     const k = data.kpis;
+    const deptLabel = data.departmentName || user.department_name || 'Département';
+    const countryLabel = data.countryName || `${user.country_flag || ''} ${user.country_name || ''}`.trim();
     return (
       <div className="space-y-8">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <h1 className="text-2xl font-bold text-[#123B66] font-display">
-              Espace {user.department_name} · {user.country_flag} {user.country_name}
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#F28C28]">
+              Tableau de bord départemental · {countryLabel}
+            </p>
+            <h1 className="text-2xl font-bold text-[#123B66] font-display mt-0.5">
+              Espace {deptLabel}
             </h1>
             <p className="text-sm text-slate-600 mt-0.5">
-              Pilotage départemental — accès strictement réservé à votre département et pays
+              Pilotage isolé — accès strictement limité au département {deptLabel} ({countryLabel})
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => onNavigate('members')}
+              className="px-4 py-2 text-xs font-semibold border border-[#123B66] text-[#123B66] rounded-lg hover:bg-[#123B66]/5 cursor-pointer"
+            >
+              Mon équipe
+            </button>
             <button
               type="button"
               onClick={() => onNavigate('missions')}

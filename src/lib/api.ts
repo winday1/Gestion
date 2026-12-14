@@ -1,5 +1,6 @@
 import type {
   ApplicationStatus,
+  InvitationStatus,
   MemberRequestStatus,
   MissionPriority,
   MissionStatus,
@@ -21,6 +22,13 @@ export function getSessionToken(): string | null {
   return memorySessionToken;
 }
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+
+export function resolveApiUrl(url: string): string {
+  if (!API_BASE_URL || /^https?:\/\//i.test(url)) return url;
+  return `${API_BASE_URL}${url.startsWith('/') ? url : `/${url}`}`;
+}
+
 export async function apiFetch<T = unknown>(url: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (memorySessionToken) {
@@ -30,7 +38,7 @@ export async function apiFetch<T = unknown>(url: string, init: RequestInit = {})
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(url, { ...init, headers });
+  const res = await fetch(resolveApiUrl(url), { ...init, headers });
   const text = await res.text();
   let data: unknown = {};
   try {
@@ -60,7 +68,7 @@ export async function downloadProtectedFile(url: string, filename: string): Prom
   if (memorySessionToken) {
     headers.set('Authorization', `Bearer ${memorySessionToken}`);
   }
-  const res = await fetch(url, { headers });
+  const res = await fetch(resolveApiUrl(url), { headers });
   if (!res.ok) {
     throw new Error('Impossible de télécharger le fichier.');
   }
@@ -80,7 +88,7 @@ export async function fetchProtectedObjectUrl(url: string): Promise<string | nul
   if (memorySessionToken) {
     headers.set('Authorization', `Bearer ${memorySessionToken}`);
   }
-  const res = await fetch(url, { headers });
+  const res = await fetch(resolveApiUrl(url), { headers });
   if (!res.ok) return null;
   const blob = await res.blob();
   return URL.createObjectURL(blob);
@@ -116,9 +124,23 @@ export const ROLE_LABELS: Record<UserRole, string> = {
 
 export const USER_STATUS_LABELS: Record<UserStatus, string> = {
   pending_verification: 'En attente de vérification',
+  pending_activation: 'En attente d’activation',
+  pending_drh_approval: 'En attente de validation DRH',
   active: 'Actif',
   suspended: 'Suspendu',
   archived: 'Archivé',
+  rejected: 'Refusé',
+};
+
+export const INVITATION_STATUS_LABELS: Record<InvitationStatus, string> = {
+  prepared: 'Invitation préparée',
+  sent: 'Envoyée sur WhatsApp',
+  accepted_pending_drh: 'Acceptée — Attente DRH',
+  confirmed: 'Confirmée par la DRH',
+  rejected: 'Refusée par la DRH',
+  activated: 'Compte activé',
+  expired: 'Expirée',
+  revoked: 'Révoquée',
 };
 
 export const MISSION_STATUS_LABELS: Record<MissionStatus, string> = {

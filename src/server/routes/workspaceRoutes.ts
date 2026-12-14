@@ -2,7 +2,7 @@ import fs from 'fs';
 import { Router } from 'express';
 import { createNotification, db, logAudit } from '../db.ts';
 import { getClientIp, requireAuth, requireRole, type AuthRequest } from '../auth.ts';
-import { resolveSafeUploadPath, saveUploadedFile, type UploadedFilePayload } from '../uploads.ts';
+import { getFileBuffer, resolveSafeUploadPath, saveUploadedFile, type UploadedFilePayload } from '../uploads.ts';
 import { addSseClient, getFirebasePublicConfig, isServerFcmConfigured } from '../push.ts';
 import type { CountdownItem } from '../../shared/types.ts';
 
@@ -493,7 +493,7 @@ router.get('/documents', (req: AuthRequest, res) => {
   res.json({ documents: accessible });
 });
 
-router.post('/documents', (req: AuthRequest, res) => {
+router.post('/documents', async (req: AuthRequest, res) => {
   try {
     const user = req.user!;
     const { title, category, countryId, departmentId, visibility, file } = req.body as {
@@ -519,7 +519,7 @@ router.post('/documents', (req: AuthRequest, res) => {
     const effectiveDept =
       user.role === 'responsable_departement' || user.role === 'membre' ? user.department_id : (departmentId ?? null);
 
-    const saved = saveUploadedFile(file);
+    const saved = await saveUploadedFile(file);
 
     const insert = db
       .prepare(
@@ -540,14 +540,14 @@ router.post('/documents', (req: AuthRequest, res) => {
       );
 
     logAudit(user.id, 'DOCUMENT_UPLOADED', 'document', Number(insert.lastInsertRowid), `Document archivé : ${title.trim()}`, getClientIp(req));
-    res.status(201).json({ id: Number(insert.lastInsertRowid) });
+    res.status(201).json({ id: Number(insert.lastInsertRowid), storedInSupabase: saved.storedInSupabase });
   } catch (err) {
     console.error('Upload doc error:', err);
     res.status(400).json({ error: err instanceof Error ? err.message : 'Erreur lors du dépôt du document.' });
   }
 });
 
-router.get('/documents/:id/download', (req: AuthRequest, res) => {
+router.get('/documents/:id/download', async (req: AuthRequest, res) => {
   const id = Number(req.params.id);
   const doc = db.prepare('SELECT * FROM documents WHERE id = ?').get(id) as
     | {
@@ -572,15 +572,15 @@ router.get('/documents/:id/download', (req: AuthRequest, res) => {
     return;
   }
 
-  const filePath = resolveSafeUploadPath(doc.file_name);
-  if (!filePath) {
+  const fileData = await getFileBuffer(doc.file_name);
+  if (!fileData) {
     res.status(404).json({ error: 'Fichier physique introuvable.' });
     return;
   }
 
-  res.setHeader('Content-Type', doc.mime_type || 'application/octet-stream');
-  res.setHeader('Content-Disposition', `attachment; filename="${doc.original_name}"`);
-  fs.createReadStream(filePath).pipe(res);
+  res.setHeader('Content-Type', doc.mime_type || fileData.mimeType || 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(doc.original_name)}"`);
+  res.send(fileData.buffer);
 });
 
 // --- ANNOUNCEMENTS ---

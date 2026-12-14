@@ -2,21 +2,30 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
+  Clock,
+  Download,
   Eye,
+  FileText,
   KeyRound,
   PauseCircle,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
+  Send,
+  ShieldOff,
   Upload,
   UserCheck,
   UserPlus,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
   apiFetch,
+  downloadProtectedFile,
   fetchProtectedObjectUrl,
   fileToUploadPayload,
+  INVITATION_STATUS_LABELS,
   MEMBER_REQUEST_STATUS_LABELS,
   ROLE_LABELS,
   USER_STATUS_LABELS,
@@ -24,6 +33,7 @@ import {
 import type {
   Country,
   Department,
+  InvitationRecord,
   MemberAssignment,
   MemberRequest,
   UserProfile,
@@ -32,6 +42,7 @@ import type {
 } from '../../shared/types.ts';
 import { CountrySelector } from '../CountrySelector.tsx';
 import { SubPageSelect } from '../SelectionSubPage.tsx';
+import { TeamDirectoryView } from './TeamAndNotificationsModules.tsx';
 
 interface Props {
   currentUser: UserProfile;
@@ -91,10 +102,22 @@ const MemberAvatar: React.FC<{
 
 const PAGE_SIZE = 10;
 
+const POST_PRESETS: { label: string; role: 'responsable_departement' | 'membre'; deptKeyword?: string; jobTitle: string }[] = [
+  { label: 'Responsable Technologie', role: 'responsable_departement', deptKeyword: 'technologie', jobTitle: 'Responsable Technologie' },
+  { label: 'Responsable Communication', role: 'responsable_departement', deptKeyword: 'communication', jobTitle: 'Responsable Communication' },
+  { label: 'Responsable Partenariats', role: 'responsable_departement', deptKeyword: 'partenariat', jobTitle: 'Responsable Partenariats' },
+  { label: 'Responsable Formations', role: 'responsable_departement', deptKeyword: 'formation', jobTitle: 'Responsable Formations' },
+  { label: 'Responsable Incubation', role: 'responsable_departement', deptKeyword: 'incubation', jobTitle: 'Responsable Incubation' },
+  { label: 'Responsable Opérations', role: 'responsable_departement', deptKeyword: 'opération', jobTitle: 'Responsable Opérations' },
+  { label: 'Responsable Secrétariat général', role: 'responsable_departement', deptKeyword: 'secrétariat', jobTitle: 'Responsable Secrétariat général' },
+  { label: 'Membre', role: 'membre', jobTitle: 'Membre iDEVENIR' },
+];
+
 export const MembersModule: React.FC<Props> = ({ currentUser }) => {
-  const [tab, setTab] = useState<'directory' | 'requests'>('directory');
+  const [tab, setTab] = useState<'directory' | 'team' | 'accepted' | 'invitations' | 'requests'>('directory');
   const [members, setMembers] = useState<UserProfile[]>([]);
   const [requests, setRequests] = useState<MemberRequest[]>([]);
+  const [invitations, setInvitations] = useState<InvitationRecord[]>([]);
   const [countries, setCountries] = useState<Country[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [loading, setLoading] = useState(true);
@@ -109,7 +132,7 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
   const [filterStatus, setFilterStatus] = useState('');
   const [page, setPage] = useState(1);
 
-  // Add Member (DRH direct) or Integration Request (President/Responsable)
+  // Add Member (DRH invitation) or Integration Request (President/Responsable)
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [formFirstName, setFormFirstName] = useState('');
   const [formLastName, setFormLastName] = useState('');
@@ -121,7 +144,6 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
   const [formDeptId, setFormDeptId] = useState<string>('');
   const [formRole, setFormRole] = useState<UserRole>('membre');
   const [formJobTitle, setFormJobTitle] = useState('');
-  const [formPassword, setFormPassword] = useState('');
   const [formJoinedAt, setFormJoinedAt] = useState(new Date().toISOString().slice(0, 10));
   const [formPhoto, setFormPhoto] = useState<{ originalName: string; mimeType: string; base64Data: string } | null>(null);
   const [formMotivation, setFormMotivation] = useState('');
@@ -165,28 +187,94 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
   const [reqEditJobTitle, setReqEditJobTitle] = useState('');
   const [reqEditMotivation, setReqEditMotivation] = useState('');
 
+  const [rejectionReasons, setRejectionReasons] = useState<Record<number, string>>({});
+  const [processingInvId, setProcessingInvId] = useState<number | null>(null);
+
   const [approvedWhatsAppModal, setApprovedWhatsAppModal] = useState<{
     whatsappUrl: string;
     activationUrl: string;
+    vercelActivationUrl?: string;
     invitationCode: string;
-    requestId: number;
+    invitationId?: number;
+    requestId?: number;
+    expiresAt?: string;
     phone: string;
     name: string;
+    subtitle?: string;
   } | null>(null);
 
-  const handleOpenWhatsApp = async (modal: NonNullable<typeof approvedWhatsAppModal>) => {
-    window.open(modal.whatsappUrl, '_blank');
+  const handleMarkWhatsAppSent = async (modal: NonNullable<typeof approvedWhatsAppModal>) => {
     try {
-      await apiFetch(`/api/member-requests/${modal.requestId}/whatsapp-sent`, { method: 'POST' });
+      if (modal.invitationId) {
+        await apiFetch(`/api/invitations/${modal.invitationId}/whatsapp-sent`, { method: 'POST' });
+      } else if (modal.requestId) {
+        await apiFetch(`/api/member-requests/${modal.requestId}/whatsapp-sent`, { method: 'POST' });
+      }
       setFeedback('Invitation marquée comme envoyée sur WhatsApp.');
       await loadData();
     } catch {
       // ignore
     }
-    setApprovedWhatsAppModal(null);
+  };
+
+  const handleResendInvitation = async (invitationId: number) => {
+    setError(null);
+    try {
+      const res = await apiFetch<{
+        invitationId: number;
+        invitationCode: string;
+        expiresAt: string;
+        activationUrl: string;
+        vercelActivationUrl?: string;
+        whatsappUrl: string;
+        name: string;
+        phone: string;
+      }>(`/api/invitations/${invitationId}/resend`, {
+        method: 'POST',
+        body: JSON.stringify({ origin: window.location.origin }),
+      });
+      setApprovedWhatsAppModal({
+        whatsappUrl: res.whatsappUrl,
+        activationUrl: res.activationUrl,
+        vercelActivationUrl: res.vercelActivationUrl,
+        invitationCode: res.invitationCode,
+        invitationId: res.invitationId,
+        expiresAt: res.expiresAt,
+        phone: res.phone,
+        name: res.name,
+        subtitle: 'Lien d’activation WhatsApp régénéré',
+      });
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Impossible de préparer le lien WhatsApp.');
+    }
+  };
+
+  const handleConfirmSentDirect = async (invitationId: number) => {
+    setError(null);
+    try {
+      await apiFetch(`/api/invitations/${invitationId}/whatsapp-sent`, { method: 'POST' });
+      setFeedback('Envoi manuel sur WhatsApp confirmé.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Impossible de mettre à jour le statut.');
+    }
+  };
+
+  const handleRevokeInvitation = async (invitationId: number) => {
+    setError(null);
+    try {
+      await apiFetch(`/api/invitations/${invitationId}/revoke`, { method: 'POST' });
+      setFeedback('Invitation révoquée.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Impossible de révoquer cette invitation.');
+    }
   };
 
   const isDrh = currentUser.role === 'drh';
+  const isPresident = currentUser.role === 'president_national';
+  const isResponsable = currentUser.role === 'responsable_departement';
 
   const loadData = async () => {
     setLoading(true);
@@ -213,10 +301,66 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
         const reqRes = await apiFetch<{ requests: MemberRequest[] }>('/api/member-requests');
         setRequests(reqRes.requests);
       }
+      if (isDrh || isPresident) {
+        const invRes = await apiFetch<{ invitations: InvitationRecord[] }>('/api/invitations');
+        setInvitations(invRes.invitations || []);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur de chargement.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleConfirmIntegration = async (inv: InvitationRecord) => {
+    setError(null);
+    setFeedback(null);
+    setProcessingInvId(inv.id);
+    try {
+      const res = await apiFetch<{ message: string }>(`/api/invitations/${inv.id}/confirm-integration`, {
+        method: 'POST',
+      });
+      setFeedback(res.message);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Impossible de confirmer cette intégration.');
+    } finally {
+      setProcessingInvId(null);
+    }
+  };
+
+  const handleRejectIntegration = async (inv: InvitationRecord) => {
+    setError(null);
+    setFeedback(null);
+    setProcessingInvId(inv.id);
+    try {
+      const res = await apiFetch<{ message: string }>(`/api/invitations/${inv.id}/reject-integration`, {
+        method: 'POST',
+        body: JSON.stringify({
+          reason: (rejectionReasons[inv.id] || '').trim() || 'Intégration non retenue par la DRH.',
+        }),
+      });
+      setFeedback(res.message);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Impossible de refuser cette intégration.');
+    } finally {
+      setProcessingInvId(null);
+    }
+  };
+
+  const applyPostPreset = (presetLabel: string) => {
+    const preset = POST_PRESETS.find((p) => p.label === presetLabel);
+    if (!preset) return;
+    setFormRole(preset.role);
+    setFormJobTitle(preset.jobTitle);
+    if (preset.deptKeyword) {
+      const matchedDept = departments.find((d) =>
+        d.name.toLowerCase().includes(preset.deptKeyword!)
+      );
+      if (matchedDept) {
+        setFormDeptId(String(matchedDept.id));
+      }
     }
   };
 
@@ -259,23 +403,91 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
     setFeedback(null);
     try {
       if (isDrh) {
-        const res = await apiFetch<{ id: number; memberCode: string }>('/api/members', {
+        const createdFirst = formFirstName.trim();
+        const createdLast = formLastName.trim();
+        const createdPhone = formPhone.trim();
+        const res = await apiFetch<{
+          id: number;
+          memberCode: string;
+          invitationId?: number;
+          invitationCode?: string;
+          expiresAt?: string;
+          activationUrl?: string;
+          vercelActivationUrl?: string;
+          whatsappUrl?: string;
+        }>('/api/members', {
           method: 'POST',
           body: JSON.stringify({
-            firstName: formFirstName,
-            lastName: formLastName,
+            firstName: createdFirst,
+            lastName: createdLast,
             email: formEmail,
-            phone: formPhone,
+            phone: createdPhone,
             countryId: formCountryId ? Number(formCountryId) : null,
             departmentId: formDeptId ? Number(formDeptId) : null,
             role: formRole,
             jobTitle: formJobTitle,
-            password: formPassword,
             joinedAt: formJoinedAt,
             photo: formPhoto,
+            sendInvitation: true,
+            origin: window.location.origin,
           }),
         });
-        setFeedback(`Membre créé avec succès (${res.memberCode}).`);
+        setFeedback(`Membre validé (${res.memberCode}). Invitation d’activation prête pour WhatsApp.`);
+        if (res.whatsappUrl) {
+          setApprovedWhatsAppModal({
+            whatsappUrl: res.whatsappUrl,
+            activationUrl: res.activationUrl || '',
+            vercelActivationUrl: res.vercelActivationUrl,
+            invitationCode: res.invitationCode || '',
+            invitationId: res.invitationId,
+            expiresAt: res.expiresAt,
+            phone: createdPhone,
+            name: `${createdFirst} ${createdLast}`,
+            subtitle: 'Compte préparé par la DRH — En attente d’activation',
+          });
+        }
+      } else if (isPresident) {
+        const createdFirst = formFirstName.trim();
+        const createdLast = formLastName.trim();
+        const createdPhone = formPhone.trim();
+        const res = await apiFetch<{
+          message: string;
+          invitationId: number;
+          invitationCode: string;
+          expiresAt: string;
+          activationUrl: string;
+          vercelActivationUrl?: string;
+          whatsappUrl: string;
+          name: string;
+          phone: string;
+        }>('/api/invitations/propose', {
+          method: 'POST',
+          body: JSON.stringify({
+            firstName: createdFirst,
+            lastName: createdLast,
+            email: formEmail,
+            phone: createdPhone,
+            countryId: currentUser.country_id,
+            departmentId: formDeptId ? Number(formDeptId) : null,
+            role: formRole === 'responsable_departement' ? 'responsable_departement' : 'membre',
+            jobTitle: formJobTitle,
+            motivation: formMotivation,
+            origin: window.location.origin,
+          }),
+        });
+        setFeedback(res.message);
+        setTab('invitations');
+        setApprovedWhatsAppModal({
+          whatsappUrl: res.whatsappUrl,
+          activationUrl: res.activationUrl,
+          vercelActivationUrl: res.vercelActivationUrl,
+          invitationCode: res.invitationCode,
+          invitationId: res.invitationId,
+          expiresAt: res.expiresAt,
+          phone: res.phone || createdPhone,
+          name: res.name || `${createdFirst} ${createdLast}`,
+          subtitle: `Invitation individuelle — ${currentUser.country_name || 'Représentation nationale'}`,
+        });
       } else {
         await apiFetch('/api/member-requests', {
           method: 'POST',
@@ -301,7 +513,6 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
       setFormPhone('');
       setFormCountryId(currentUser.country_id ? String(currentUser.country_id) : '');
       setFormJobTitle('');
-      setFormPassword('');
       setFormPhoto(null);
       setFormMotivation('');
       await loadData();
@@ -409,12 +620,19 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
       const res = await apiFetch<{
         message: string;
         memberCode?: string;
+        invitationId?: number;
         invitationCode?: string;
+        expiresAt?: string;
         whatsappUrl?: string;
         activationUrl?: string;
+        vercelActivationUrl?: string;
       }>(`/api/member-requests/${id}/review`, {
         method: 'PATCH',
-        body: JSON.stringify({ decision, comment: reviewComment[id] || '' }),
+        body: JSON.stringify({
+          decision,
+          comment: reviewComment[id] || '',
+          origin: window.location.origin,
+        }),
       });
       setFeedback(res.message);
       if (res.whatsappUrl) {
@@ -422,10 +640,14 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
         setApprovedWhatsAppModal({
           whatsappUrl: res.whatsappUrl,
           activationUrl: res.activationUrl || '',
+          vercelActivationUrl: res.vercelActivationUrl,
           invitationCode: res.invitationCode || '',
+          invitationId: res.invitationId,
           requestId: id,
+          expiresAt: res.expiresAt,
           phone: reqObj?.phone || '',
           name: reqObj ? `${reqObj.first_name} ${reqObj.last_name}` : '',
+          subtitle: 'Intégration approuvée par la DRH',
         });
       }
       await loadData();
@@ -470,6 +692,11 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
     }
   };
 
+  const acceptedInvitations = useMemo(
+    () => invitations.filter((i) => i.status === 'accepted_pending_drh'),
+    [invitations]
+  );
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -477,8 +704,10 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
           <h1 className="text-2xl font-bold text-[#123B66] font-display">Gestion des membres</h1>
           <p className="text-sm text-slate-600 mt-0.5">
             {isDrh
-              ? 'Annuaire global, fiches détaillées, affectations et validation des intégrations'
-              : 'Membres de votre périmètre et demandes d’intégration'}
+              ? 'Annuaire global, invitations acceptées, affectations et validation officielle'
+              : isPresident
+                ? `Représentation ${currentUser.country_flag || ''} ${currentUser.country_name || ''} — Invitations WhatsApp & suivi des intégrations`
+                : 'Membres de votre périmètre et demandes d’intégration'}
           </p>
         </div>
 
@@ -488,8 +717,8 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
             onClick={() => setShowCreateModal(true)}
             className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#123B66] hover:bg-[#0D2C4D] text-white text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap self-start"
           >
-            {isDrh ? <Plus className="w-4 h-4" /> : <UserPlus className="w-4 h-4" />}
-            {isDrh ? 'Ajouter un membre' : 'Demander une intégration'}
+            {isDrh ? <Plus className="w-4 h-4" /> : isPresident ? <Send className="w-4 h-4" /> : <UserPlus className="w-4 h-4" />}
+            {isDrh ? 'Ajouter / Inviter un membre' : isPresident ? 'Inviter sur WhatsApp' : 'Demander une intégration'}
           </button>
         )}
       </div>
@@ -500,7 +729,7 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
       )}
 
       {currentUser.role !== 'membre' && (
-        <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
           <button
             type="button"
             onClick={() => setTab('directory')}
@@ -510,6 +739,48 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
           >
             Annuaire ({members.length})
           </button>
+          {isDrh && (
+            <button
+              type="button"
+              onClick={() => setTab('accepted')}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 ${
+                tab === 'accepted' ? 'bg-white text-[#123B66] shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <span>Invitations acceptées</span>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums ${
+                  acceptedInvitations.length > 0
+                    ? 'bg-[#F28C28] text-white'
+                    : 'bg-slate-300/70 text-slate-700'
+                }`}
+              >
+                {acceptedInvitations.length}
+              </span>
+            </button>
+          )}
+          {(isDrh || isPresident) && (
+            <button
+              type="button"
+              onClick={() => setTab('invitations')}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                tab === 'invitations' ? 'bg-white text-[#123B66] shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Invitations WhatsApp ({invitations.length})
+            </button>
+          )}
+          {isResponsable && (
+            <button
+              type="button"
+              onClick={() => setTab('team')}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                tab === 'team' ? 'bg-white text-[#123B66] shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Équipe du pays
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setTab('requests')}
@@ -521,6 +792,8 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
           </button>
         </div>
       )}
+
+      {tab === 'team' && <TeamDirectoryView currentUser={currentUser} />}
 
       {tab === 'directory' && (
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
@@ -585,8 +858,11 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
                 columns={1}
                 options={[
                   { value: 'active', label: 'Actif' },
-                  { value: 'pending_verification', label: 'En attente' },
+                  { value: 'pending_drh_approval', label: 'En attente de validation DRH' },
+                  { value: 'pending_activation', label: 'En attente d’activation' },
+                  { value: 'pending_verification', label: 'En attente de vérification' },
                   { value: 'suspended', label: 'Suspendu' },
+                  { value: 'rejected', label: 'Refusé' },
                   { value: 'archived', label: 'Archivé' },
                 ]}
               />
@@ -666,7 +942,7 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
                           className={`text-xs font-semibold ${
                             m.status === 'active'
                               ? 'text-emerald-700'
-                              : m.status === 'pending_verification'
+                              : m.status === 'pending_verification' || m.status === 'pending_activation'
                                 ? 'text-amber-700'
                                 : 'text-rose-700'
                           }`}
@@ -829,10 +1105,27 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
                     <strong>Note DRH :</strong> {r.drh_comment}
                   </p>
                 )}
-                {r.status === 'approved' && r.invitation_code && (
-                  <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-lg font-mono">
-                    Invitation d’activation générée : <strong>{r.invitation_code}</strong>
-                  </p>
+                {r.status === 'approved' && (r.invitation_code || r.invitation_status) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-lg text-xs">
+                    <div className="text-emerald-900">
+                      Invitation : <strong className="font-mono">{r.invitation_code || '—'}</strong>
+                      {r.invitation_status && (
+                        <span className="ml-2 font-semibold">
+                          · {INVITATION_STATUS_LABELS[r.invitation_status]}
+                        </span>
+                      )}
+                    </div>
+                    {isDrh && r.invitation_id && r.invitation_status !== 'activated' && (
+                      <button
+                        type="button"
+                        onClick={() => void handleResendInvitation(r.invitation_id!)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-md cursor-pointer"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        Envoyer / Renvoyer sur WhatsApp
+                      </button>
+                    )}
+                  </div>
                 )}
 
                 {r.status === 'correction_requested' && (r.requested_by_user_id === currentUser.id || isDrh) && (
@@ -884,6 +1177,291 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
               </div>
             ))
           )}
+        </div>
+      )}
+
+      {tab === 'accepted' && isDrh && (
+        <div className="space-y-4">
+          <div className="bg-white border border-slate-200 rounded-lg p-5">
+            <h2 className="text-base font-bold text-[#123B66] font-display">
+              Invitations acceptées — Validation finale DRH
+            </h2>
+            <p className="text-xs text-slate-600 mt-1">
+              Les candidats ci-dessous ont accepté leur invitation, défini leur mot de passe et transmis leur dossier.
+              Leur compte reste bloqué tant que vous n’avez pas cliqué sur « Confirmer l’intégration ».
+            </p>
+          </div>
+
+          {acceptedInvitations.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-lg p-8 text-center text-sm text-slate-500">
+              Aucune invitation acceptée en attente de confirmation DRH.
+            </div>
+          ) : (
+            acceptedInvitations.map((inv) => (
+              <div key={inv.id} className="bg-white border border-amber-200 rounded-lg p-5 space-y-4 shadow-sm">
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 border-b border-slate-100 pb-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-bold text-[#123B66] font-display">
+                        {inv.first_name} {inv.last_name}
+                      </h3>
+                      <span className="font-mono text-xs px-2 py-0.5 rounded bg-slate-100 text-slate-700">
+                        {inv.invitation_code}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 mt-1">
+                      {inv.email} · WhatsApp : {inv.phone}
+                    </p>
+                  </div>
+
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold whitespace-nowrap self-start">
+                    <Clock className="w-3.5 h-3.5" />
+                    Acceptée le {inv.accepted_at ? inv.accepted_at.slice(0, 10) : inv.updated_at.slice(0, 10)}
+                  </span>
+                </div>
+
+                <div className="grid sm:grid-cols-3 gap-3 text-xs bg-[#F4F6F8] p-3.5 rounded-lg">
+                  <div>
+                    <p className="text-slate-500">Pays / Représentation</p>
+                    <p className="font-semibold text-slate-900 mt-0.5">
+                      {inv.country_flag ? `${inv.country_flag} ` : ''}
+                      {inv.country_name || 'Administration centrale'}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Poste & Département attribués</p>
+                    <p className="font-semibold text-[#123B66] mt-0.5">
+                      {inv.job_title || ROLE_LABELS[inv.role]}
+                    </p>
+                    <p className="text-[11px] text-slate-600">
+                      {ROLE_LABELS[inv.role]}
+                      {inv.department_name ? ` · ${inv.department_name}` : ''}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Proposé(e) par</p>
+                    <p className="font-semibold text-slate-900 mt-0.5">
+                      {inv.proposed_by_name || 'DRH iDEVENIR'}
+                    </p>
+                  </div>
+                </div>
+
+                {(inv.candidate_note || inv.document_filename) && (
+                  <div className="space-y-2 border border-slate-200 rounded-lg p-3.5 text-xs">
+                    {inv.candidate_note && (
+                      <div>
+                        <p className="font-semibold text-slate-700 mb-0.5">Informations fournies par le candidat :</p>
+                        <p className="text-slate-700 whitespace-pre-line">{inv.candidate_note}</p>
+                      </div>
+                    )}
+                    {inv.document_filename && (
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void downloadProtectedFile(
+                              `/api/invitations/${inv.id}/document`,
+                              inv.document_original_name || `dossier-${inv.invitation_code}.pdf`
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-[#123B66] text-[#123B66] hover:bg-[#123B66] hover:text-white rounded-md font-semibold cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <FileText className="w-3.5 h-3.5" />
+                          Télécharger le document ({inv.document_original_name || 'Justificatif'})
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3 pt-1">
+                  <input
+                    type="text"
+                    placeholder="Motif en cas de refus (optionnel)..."
+                    value={rejectionReasons[inv.id] || ''}
+                    onChange={(e) =>
+                      setRejectionReasons((prev) => ({ ...prev, [inv.id]: e.target.value }))
+                    }
+                    className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={processingInvId === inv.id}
+                      onClick={() => void handleConfirmIntegration(inv)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      Confirmer l’intégration
+                    </button>
+                    <button
+                      type="button"
+                      disabled={processingInvId === inv.id}
+                      onClick={() => void handleRejectIntegration(inv)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+                    >
+                      <XCircle className="w-4 h-4" />
+                      Refuser
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {tab === 'invitations' && (isDrh || isPresident) && (
+        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-[#F4F6F8]">
+            <div>
+              <h2 className="text-sm font-bold text-[#123B66] font-display">
+                Suivi des invitations WhatsApp
+              </h2>
+              <p className="text-xs text-slate-600">
+                {isPresident
+                  ? 'Chaque candidat dispose d’un lien individuel unique et expirable. Après acceptation du candidat, la confirmation finale appartient exclusivement à la DRH.'
+                  : 'Chaque invitation est individuelle, à usage unique, expirable et synchronisée avec Supabase.'}
+              </p>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 text-slate-500 text-left border-b border-slate-200">
+                <tr>
+                  <th className="px-4 py-3 font-semibold">Code</th>
+                  <th className="px-4 py-3 font-semibold">Candidat</th>
+                  <th className="px-4 py-3 font-semibold">Poste & Périmètre</th>
+                  <th className="px-4 py-3 font-semibold">Émission / Expiration</th>
+                  <th className="px-4 py-3 font-semibold">Statut</th>
+                  <th className="px-4 py-3 font-semibold text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {invitations.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                      Aucune invitation enregistrée.
+                    </td>
+                  </tr>
+                ) : (
+                  invitations.map((inv) => (
+                    <tr key={inv.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-3 font-mono font-semibold text-[#123B66] whitespace-nowrap">
+                        {inv.invitation_code}
+                      </td>
+                      <td className="px-4 py-3">
+                        <p className="font-semibold text-slate-900">
+                          {inv.first_name} {inv.last_name}
+                        </p>
+                        <p className="text-slate-500">
+                          {inv.email} · {inv.phone}
+                        </p>
+                      </td>
+                      <td className="px-4 py-3">
+                        <p className="font-semibold text-slate-800">{inv.job_title || ROLE_LABELS[inv.role]}</p>
+                        <p className="text-slate-500">
+                          {inv.country_flag ? `${inv.country_flag} ` : ''}
+                          {inv.country_name || 'Global'}
+                          {inv.department_name ? ` · ${inv.department_name}` : ''}
+                        </p>
+                        {inv.proposed_by_name && (
+                          <p className="text-[11px] text-slate-400">Par {inv.proposed_by_name}</p>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-slate-600 tabular-nums whitespace-nowrap">
+                        <p>Créée : {inv.created_at.slice(0, 10)}</p>
+                        <p>Expire : {inv.expires_at.slice(0, 10)}</p>
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded font-semibold ${
+                            inv.status === 'confirmed' || inv.status === 'activated'
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : inv.status === 'accepted_pending_drh'
+                                ? 'bg-amber-50 text-amber-800 border border-amber-300'
+                                : inv.status === 'sent'
+                                  ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                                  : inv.status === 'expired' || inv.status === 'revoked' || inv.status === 'rejected'
+                                    ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                    : 'bg-slate-100 text-slate-700 border border-slate-200'
+                          }`}
+                        >
+                          {INVITATION_STATUS_LABELS[inv.status]}
+                        </span>
+                        {inv.status === 'rejected' && inv.rejection_reason && (
+                          <p className="text-[11px] text-rose-600 mt-1 max-w-[200px]">{inv.rejection_reason}</p>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        {inv.status === 'confirmed' || inv.status === 'activated' ? (
+                          <span className="text-emerald-700 font-semibold whitespace-nowrap">
+                            Confirmé le {(inv.reviewed_at || inv.activated_at || inv.updated_at).slice(0, 10)}
+                          </span>
+                        ) : inv.status === 'accepted_pending_drh' ? (
+                          isDrh ? (
+                            <button
+                              type="button"
+                              onClick={() => setTab('accepted')}
+                              className="px-2.5 py-1.5 bg-[#F28C28] hover:bg-[#DC7A19] text-white font-semibold rounded-md cursor-pointer whitespace-nowrap"
+                            >
+                              Examiner & Confirmer
+                            </button>
+                          ) : (
+                            <span className="text-amber-700 font-semibold whitespace-nowrap">
+                              En attente validation DRH
+                            </span>
+                          )
+                        ) : inv.status === 'rejected' ? (
+                          <span className="text-rose-700 font-semibold">Refusée DRH</span>
+                        ) : (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleResendInvitation(inv.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-md cursor-pointer whitespace-nowrap"
+                            >
+                              {inv.status === 'prepared' ? (
+                                <>
+                                  <Send className="w-3 h-3" />
+                                  Envoyer l’invitation WhatsApp
+                                </>
+                              ) : (
+                                <>
+                                  <RefreshCw className="w-3 h-3" />
+                                  Renvoyer
+                                </>
+                              )}
+                            </button>
+                            {inv.status === 'prepared' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleConfirmSentDirect(inv.id)}
+                                className="px-2.5 py-1.5 border border-slate-300 text-slate-700 hover:border-[#123B66] font-semibold rounded-md cursor-pointer whitespace-nowrap"
+                              >
+                                Confirmer envoi
+                              </button>
+                            )}
+                            {(inv.status === 'prepared' || inv.status === 'sent') && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRevokeInvitation(inv.id)}
+                                title="Révoquer cette invitation"
+                                className="p-1.5 border border-rose-200 text-rose-700 hover:bg-rose-50 rounded-md cursor-pointer"
+                              >
+                                <ShieldOff className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
@@ -1020,19 +1598,42 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
         </div>
       )}
 
-      {/* CREATE MEMBER / REQUEST MODAL */}
+      {/* CREATE MEMBER / WHATSAPP INVITATION MODAL */}
       {showCreateModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-6 shadow-xl my-8">
             <div className="flex items-center justify-between mb-5">
               <h2 className="text-lg font-bold text-[#123B66] font-display">
-                {isDrh ? 'Ajouter un membre officiel' : 'Soumettre une demande d’intégration'}
+                {isDrh
+                  ? 'Ajouter et inviter un membre officiel'
+                  : isPresident
+                    ? `Inviter sur WhatsApp (${currentUser.country_flag || ''} ${currentUser.country_name || ''})`
+                    : 'Soumettre une demande d’intégration'}
               </h2>
               <button type="button" onClick={() => setShowCreateModal(false)} className="p-1 text-slate-400 cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
             <form onSubmit={handleCreateSubmit} className="space-y-3.5">
+              {(isDrh || isPresident) && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Poste prédéfini iDEVENIR (sélection rapide)
+                  </label>
+                  <SubPageSelect
+                    value=""
+                    onChange={(val) => applyPostPreset(val)}
+                    placeholder="Choisir un poste type (Technologie, Communication, Membre...)..."
+                    pageTitle="Sélectionner le poste proposé"
+                    options={POST_PRESETS.map((p) => ({
+                      value: p.label,
+                      label: p.label,
+                      subtitle: ROLE_LABELS[p.role],
+                    }))}
+                  />
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Prénom</label>
@@ -1067,12 +1668,13 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Téléphone</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Numéro WhatsApp</label>
                   <input
                     type="tel"
                     required
                     value={formPhone}
                     onChange={(e) => setFormPhone(e.target.value)}
+                    placeholder="+225..."
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   />
                 </div>
@@ -1121,7 +1723,7 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
                     columns={1}
                     options={[
                       { value: 'membre', label: 'Membre' },
-                      ...(isDrh || currentUser.role === 'president_national'
+                      ...(isDrh || isPresident
                         ? [{ value: 'responsable_departement', label: 'Responsable de département' }]
                         : []),
                       ...(isDrh ? [{ value: 'president_national', label: 'Président national' }] : []),
@@ -1129,12 +1731,12 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Fonction / Titre</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Poste / Fonction exacte</label>
                   <input
                     type="text"
                     value={formJobTitle}
                     onChange={(e) => setFormJobTitle(e.target.value)}
-                    placeholder="Ex: Chargé de projets"
+                    placeholder="Ex: Responsable Technologie"
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   />
                 </div>
@@ -1165,34 +1767,39 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
                       </label>
                     </div>
                   </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Mot de passe initial (8+ car.)</label>
-                    <input
-                      type="password"
-                      required
-                      minLength={8}
-                      value={formPassword}
-                      onChange={(e) => setFormPassword(e.target.value)}
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                    />
+                  <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-900">
+                    Un lien d’invitation unique et sécurisé sera généré automatiquement pour WhatsApp. Après acceptation
+                    par le candidat, vous confirmerez son intégration depuis « Invitations acceptées ».
                   </div>
                 </>
               ) : (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Motif de l’intégration</label>
-                  <textarea
-                    rows={3}
-                    value={formMotivation}
-                    onChange={(e) => setFormMotivation(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                  />
-                </div>
+                <>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Motif / Note (optionnel)</label>
+                    <textarea
+                      rows={2}
+                      value={formMotivation}
+                      onChange={(e) => setFormMotivation(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  {isPresident && (
+                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900">
+                      Un lien individuel unique sera généré pour ce candidat afin que vous l’envoyiez depuis votre
+                      propre WhatsApp. La DRH validera définitivement le compte après son acceptation.
+                    </div>
+                  )}
+                </>
               )}
               <button
                 type="submit"
                 className="w-full py-2.5 bg-[#123B66] hover:bg-[#0D2C4D] text-white text-sm font-semibold rounded-lg cursor-pointer"
               >
-                {isDrh ? 'Créer le compte membre' : 'Soumettre à la DRH'}
+                {isDrh
+                  ? 'Valider et générer l’invitation WhatsApp'
+                  : isPresident
+                    ? 'Générer le lien et ouvrir WhatsApp'
+                    : 'Soumettre à la DRH'}
               </button>
             </form>
           </div>
@@ -1306,8 +1913,11 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
                     columns={1}
                     options={[
                       { value: 'active', label: 'Actif' },
+                      { value: 'pending_drh_approval', label: 'En attente de validation DRH' },
+                      { value: 'pending_activation', label: 'En attente d’activation' },
                       { value: 'pending_verification', label: 'En attente de vérification' },
                       { value: 'suspended', label: 'Suspendu' },
+                      { value: 'rejected', label: 'Refusé' },
                       { value: 'archived', label: 'Archivé' },
                     ]}
                   />
@@ -1479,8 +2089,10 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
           <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 shadow-xl space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <p className="text-xs font-semibold text-emerald-700">Intégration approuvée avec succès</p>
-                <h3 className="text-lg font-bold text-[#123B66] font-display">Invitation WhatsApp prête</h3>
+                <p className="text-xs font-semibold text-emerald-700">
+                  {approvedWhatsAppModal.subtitle || 'Intégration approuvée avec succès'}
+                </p>
+                <h3 className="text-lg font-bold text-[#123B66] font-display">Invitation d’activation WhatsApp</h3>
               </div>
               <button
                 type="button"
@@ -1491,18 +2103,47 @@ export const MembersModule: React.FC<Props> = ({ currentUser }) => {
               </button>
             </div>
             <p className="text-sm text-slate-600">
-              Un lien d’activation sécurisé unique a été généré pour <strong>{approvedWhatsAppModal.name}</strong> (Code : <span className="font-mono font-bold text-[#123B66]">{approvedWhatsAppModal.invitationCode}</span>).
+              Un lien d’activation unique{approvedWhatsAppModal.expiresAt ? ` (valable jusqu’au ${approvedWhatsAppModal.expiresAt.slice(0, 10)})` : ''} a été généré pour{' '}
+              <strong>{approvedWhatsAppModal.name}</strong> ({approvedWhatsAppModal.phone}) — Réf.{' '}
+              <span className="font-mono font-bold text-[#123B66]">{approvedWhatsAppModal.invitationCode}</span>.
             </p>
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-slate-700 break-all">
               {approvedWhatsAppModal.activationUrl}
             </div>
-            <div className="flex flex-col gap-2.5 pt-2">
+            {approvedWhatsAppModal.vercelActivationUrl &&
+              approvedWhatsAppModal.vercelActivationUrl !== approvedWhatsAppModal.activationUrl && (
+                <div className="p-3 bg-sky-50 border border-sky-200 rounded-lg space-y-1">
+                  <p className="text-[11px] font-semibold text-[#123B66]">
+                    Lien officiel Vercel (accompagné dans le message WhatsApp) :
+                  </p>
+                  <p className="text-xs font-mono text-slate-700 break-all">
+                    {approvedWhatsAppModal.vercelActivationUrl}
+                  </p>
+                </div>
+              )}
+            <p className="text-[11px] text-slate-500">
+              Aucun mot de passe n’est envoyé sur WhatsApp. Cliquez ci-dessous pour ouvrir WhatsApp avec le message prérempli, puis appuyez sur Envoyer.
+            </p>
+            <div className="flex flex-col gap-2 pt-1">
+              <a
+                href={approvedWhatsAppModal.whatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => void handleMarkWhatsAppSent(approvedWhatsAppModal)}
+                className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg flex items-center justify-center gap-2 shadow-sm"
+              >
+                <Send className="w-4 h-4" />
+                Envoyer l’invitation WhatsApp
+              </a>
               <button
                 type="button"
-                onClick={() => handleOpenWhatsApp(approvedWhatsAppModal)}
-                className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer shadow-sm"
+                onClick={() => {
+                  void handleMarkWhatsAppSent(approvedWhatsAppModal);
+                  setApprovedWhatsAppModal(null);
+                }}
+                className="w-full py-2 border border-emerald-300 text-emerald-800 text-xs font-semibold rounded-lg hover:bg-emerald-50 cursor-pointer"
               >
-                <span>💬 Envoyer l'invitation sur WhatsApp</span>
+                Confirmer l’envoi manuel
               </button>
               <button
                 type="button"

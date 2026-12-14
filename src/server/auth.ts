@@ -123,6 +123,18 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
     return;
   }
 
+  if (user.status === 'rejected') {
+    res.status(403).json({ error: 'Votre demande d’intégration a été refusée par la DRH.' });
+    return;
+  }
+
+  if (user.status === 'pending_drh_approval') {
+    res.status(403).json({
+      error: 'Votre acceptation est enregistrée. Votre compte reste en attente de confirmation définitive par la DRH.',
+    });
+    return;
+  }
+
   if (user.status !== 'active') {
     res.status(403).json({ error: 'Compte en attente de vérification ou d’activation.' });
     return;

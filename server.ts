@@ -16,6 +16,35 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '8mb' }));
 
+  const configuredOrigins = new Set<string>(['https://mygestion-orpin.vercel.app']);
+  for (const envUrl of [process.env.APP_URL, process.env.PUBLIC_VERCEL_URL]) {
+    if (envUrl) {
+      try {
+        configuredOrigins.add(new URL(envUrl).origin);
+      } catch {
+        // ignore invalid URL
+      }
+    }
+  }
+
+  app.use('/api', (req, res, next) => {
+    const reqOrigin = req.get('origin');
+    const isAllowed =
+      Boolean(reqOrigin) &&
+      (configuredOrigins.has(reqOrigin!) || /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(reqOrigin!));
+    if (isAllowed && reqOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   // Serve exact installed Firebase compat scripts locally for Service Worker reliability
   app.get('/vendor/firebase-app-compat.js', (_req, res) => {
     const file = path.resolve(process.cwd(), 'node_modules/firebase/firebase-app-compat.js');

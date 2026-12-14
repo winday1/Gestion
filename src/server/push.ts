@@ -224,6 +224,22 @@ export function broadcastSseNotification(event: DispatchedNotificationEvent) {
   }
 }
 
+export function broadcastCommunityMessageSse(userIds: number[], message: unknown) {
+  const payload = `event: community_message\ndata: ${JSON.stringify(message)}\n\n`;
+  const uniqueIds = new Set(userIds);
+  for (const uid of uniqueIds) {
+    const clients = sseClients.get(uid);
+    if (!clients || clients.size === 0) continue;
+    for (const client of clients) {
+      try {
+        client.write(payload);
+      } catch {
+        // ignore closed stream
+      }
+    }
+  }
+}
+
 let initialized = false;
 export function initPushDispatcher() {
   if (initialized) return;

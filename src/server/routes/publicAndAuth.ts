@@ -20,6 +20,15 @@ import {
   type AuthRequest,
 } from '../auth.ts';
 import { saveUploadedFile, type UploadedFilePayload } from '../uploads.ts';
+import { expireStaleInvitations, syncInvitationRowToSupabaseById, type InvitableRole } from '../invitations.ts';
+import {
+  clearUserSupabaseToken,
+  registerUserInSupabaseAuth,
+  setUserSupabaseToken,
+  syncProfileToSupabase,
+  updateSupabaseUserPassword,
+  verifySupabasePasswordLogin,
+} from '../supabaseAuth.ts';
 
 const router = Router();
 
@@ -100,7 +109,7 @@ router.get('/public/offers', (_req, res) => {
   }
 });
 
-router.post('/public/apply', (req, res) => {
+router.post('/public/apply', async (req, res) => {
   try {
     const {
       offerId,
@@ -147,7 +156,7 @@ router.post('/public/apply', (req, res) => {
     let cvFilename: string | null = null;
     let cvOriginalName: string | null = null;
     if (cvFile && cvFile.base64Data) {
-      const saved = saveUploadedFile(cvFile);
+      const saved = await saveUploadedFile(cvFile);
       cvFilename = saved.storedName;
       cvOriginalName = saved.originalName;
     }
@@ -219,7 +228,7 @@ router.get('/auth/bootstrap-status', (_req, res) => {
   });
 });
 
-router.post('/auth/bootstrap-drh', (req, res) => {
+router.post('/auth/bootstrap-drh', async (req, res) => {
   try {
     const existingDrh = db.prepare("SELECT COUNT(*) as count FROM users WHERE role = 'drh'").get() as { count: number };
     if (existingDrh.count > 0) {
@@ -284,10 +293,21 @@ router.post('/auth/bootstrap-drh', (req, res) => {
       resolvedCountryCode = resolvedCountry.countryCode;
     }
 
+    const supRes = await registerUserInSupabaseAuth({
+      email: emailNorm,
+      password,
+      firstName: firstName.trim(),
+      lastName: lastName.trim(),
+      role: 'drh',
+      countryId: resolvedCountryId,
+      departmentId: rhDept?.id ?? null,
+      emailConfirm: true,
+    });
+
     const insert = db
       .prepare(
-        `INSERT INTO users (member_code, first_name, last_name, email, phone, country_id, country_code, department_id, role, job_title, status, password_hash, password_salt, email_verified)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'drh', 'Directrice des Ressources Humaines', 'active', ?, ?, 1)`
+        `INSERT INTO users (member_code, first_name, last_name, email, phone, country_id, country_code, department_id, role, job_title, status, supabase_user_id, password_hash, password_salt, email_verified)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'drh', 'Directrice des Ressources Humaines', 'active', ?, ?, ?, 1)`
       )
       .run(
         memberCode,
@@ -298,6 +318,7 @@ router.post('/auth/bootstrap-drh', (req, res) => {
         resolvedCountryId,
         resolvedCountryCode,
         rhDept?.id ?? null,
+        supRes.supabaseUserId,
         hash,
         salt
       );
@@ -305,6 +326,22 @@ router.post('/auth/bootstrap-drh', (req, res) => {
     const userId = Number(insert.lastInsertRowid);
     const token = createSessionForUser(userId, req);
     const user = fetchUserProfileById(userId);
+
+    void syncProfileToSupabase({
+      supabase_user_id: supRes.supabaseUserId,
+      member_code: memberCode,
+      first_name: firstName.trim(),
+      last_name: lastName.trim(),
+      email: emailNorm,
+      phone: phone.trim(),
+      role: 'drh',
+      job_title: 'Directrice des Ressources Humaines',
+      country_id: resolvedCountryId,
+      country_code: resolvedCountryCode,
+      department_id: rhDept?.id ?? null,
+      status: 'active',
+      joined_at: new Date().toISOString().slice(0, 10),
+    });
 
     logAudit(userId, 'DRH_BOOTSTRAP', 'user', userId, `Initialisation du compte DRH principal (${emailNorm})`, getClientIp(req));
 
@@ -315,103 +352,138 @@ router.post('/auth/bootstrap-drh', (req, res) => {
   }
 });
 
-router.post('/auth/register', (req, res) => {
+router.post('/auth/register', (_req, res) => {
+  res.status(403).json({
+    error:
+      'L’inscription libre est désactivée. Seules les personnes validées par la DRH et munies d’un lien d’invitation peuvent activer un compte institutionnel.',
+  });
+});
+
+router.get('/auth/invitations/verify', (req, res) => {
   try {
-    // IMPORTANT: Never accept role, departmentId, or permissions from public registration!
-    const { firstName, lastName, email, phone, countryId, countryCode, password, confirmPassword } = req.body as {
-      firstName: string;
-      lastName: string;
-      email: string;
-      phone: string;
-      countryId?: number | null;
-      countryCode?: string | null;
-      password: string;
-      confirmPassword: string;
-    };
-
-    if (!firstName?.trim() || !lastName?.trim() || !email?.trim() || !phone?.trim() || (!countryId && !countryCode) || !password) {
-      res.status(400).json({ error: 'Veuillez renseigner tous les champs requis.' });
+    const rawToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    if (!rawToken) {
+      res.status(400).json({ valid: false, error: 'Jeton d’activation manquant.' });
       return;
     }
 
-    const emailNorm = email.trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailNorm)) {
-      res.status(400).json({ error: 'Adresse e-mail invalide.' });
-      return;
-    }
+    expireStaleInvitations();
+    const tokenHash = hashToken(rawToken);
 
-    if (password.length < 8) {
-      res.status(400).json({ error: 'Le mot de passe doit contenir au moins 8 caractères.' });
-      return;
-    }
-    if (password !== confirmPassword) {
-      res.status(400).json({ error: 'La confirmation du mot de passe ne correspond pas.' });
-      return;
-    }
-
-    const resolvedCountry = resolveActiveRepresentation({ countryCode, countryId });
-    if (!resolvedCountry) {
-      res.status(400).json({ error: 'Veuillez sélectionner une représentation nationale iDEVENIR active.' });
-      return;
-    }
-
-    const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(emailNorm);
-    if (existing) {
-      res.status(409).json({ error: 'Un compte existe déjà avec cette adresse e-mail.' });
-      return;
-    }
-
-    const { hash, salt } = hashPassword(password);
-    const verificationCode = generateSixDigitCode();
-    const verificationHash = hashToken(verificationCode);
-    const verificationExpires = new Date(Date.now() + 30 * 60 * 1000).toISOString();
-    const memberCode = generateMemberCode();
-
-    const insert = db
+    const inv = db
       .prepare(
-        `INSERT INTO users (member_code, first_name, last_name, email, phone, country_id, country_code, department_id, role, job_title, status, password_hash, password_salt, email_verified, verification_code_hash, verification_expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'membre', 'Membre inscrit', 'pending_verification', ?, ?, 0, ?, ?)`
+        `SELECT i.id, i.invitation_code, i.first_name, i.last_name, i.email, i.phone, i.role, i.job_title,
+                i.country_id, i.department_id, i.source_type, i.status, i.expires_at,
+                COALESCE(c.name, wc.name) AS country_name,
+                COALESCE(c.flag_emoji, wc.flag_emoji) AS country_flag,
+                d.name AS department_name,
+                u.first_name || ' ' || u.last_name AS proposed_by_name,
+                u.role AS proposed_by_role
+         FROM invitations i
+         LEFT JOIN countries c ON i.country_id = c.id
+         LEFT JOIN world_countries wc ON UPPER(wc.code) = UPPER(COALESCE(c.code, i.country_code))
+         LEFT JOIN departments d ON i.department_id = d.id
+         LEFT JOIN users u ON i.created_by_user_id = u.id
+         WHERE i.token_hash = ?`
       )
-      .run(
-        memberCode,
-        firstName.trim(),
-        lastName.trim(),
-        emailNorm,
-        phone.trim(),
-        resolvedCountry.countryId,
-        resolvedCountry.countryCode,
-        hash,
-        salt,
-        verificationHash,
-        verificationExpires
+      .get(tokenHash) as
+      | {
+          id: number;
+          invitation_code: string;
+          first_name: string;
+          last_name: string;
+          email: string;
+          phone: string;
+          role: InvitableRole;
+          job_title: string | null;
+          country_id: number | null;
+          department_id: number | null;
+          source_type: string;
+          status: string;
+          expires_at: string;
+          country_name: string | null;
+          country_flag: string | null;
+          department_name: string | null;
+          proposed_by_name: string | null;
+          proposed_by_role: string | null;
+        }
+      | undefined;
+
+    if (!inv) {
+      res.status(404).json({
+        valid: false,
+        error: 'Lien d’invitation invalide, expiré ou déjà utilisé.',
+      });
+      return;
+    }
+
+    if (inv.status === 'accepted_pending_drh') {
+      res.status(400).json({
+        valid: false,
+        error: 'Vous avez déjà accepté cette invitation. Votre dossier est transmis et en attente de confirmation par la DRH.',
+      });
+      return;
+    }
+
+    if (inv.status === 'confirmed' || inv.status === 'activated') {
+      res.status(400).json({
+        valid: false,
+        error: 'Ce lien d’invitation a déjà été confirmé et votre compte est actif. Veuillez vous connecter.',
+      });
+      return;
+    }
+
+    if (inv.status === 'rejected') {
+      res.status(400).json({
+        valid: false,
+        error: 'Cette proposition d’intégration a été refusée par la DRH.',
+      });
+      return;
+    }
+
+    if (inv.status === 'revoked') {
+      res.status(400).json({
+        valid: false,
+        error: 'Cette invitation a été révoquée.',
+      });
+      return;
+    }
+
+    if (inv.status === 'expired' || new Date(inv.expires_at).getTime() <= Date.now()) {
+      db.prepare("UPDATE invitations SET status = 'expired', token_hash = NULL, updated_at = datetime('now') WHERE id = ?").run(
+        inv.id
       );
+      void syncInvitationRowToSupabaseById(inv.id);
+      res.status(400).json({
+        valid: false,
+        error: 'Ce lien d’invitation a expiré. Veuillez demander un nouveau lien à votre Président national ou à la DRH.',
+      });
+      return;
+    }
 
-    const userId = Number(insert.lastInsertRowid);
-
-    notifyAllDrh(
-      'Nouvelle inscription à affecter',
-      `${firstName.trim()} ${lastName.trim()} (${resolvedCountry.countryName}) s'est inscrit(e) et attend une vérification/affectation.`,
-      'members'
-    );
-
-    logAudit(
-      userId,
-      'USER_REGISTERED',
-      'user',
-      userId,
-      `Inscription publique (${emailNorm}) - Pays: ${resolvedCountry.countryName} (${resolvedCountry.countryCode})`,
-      getClientIp(req)
-    );
-
-    res.status(201).json({
-      message: 'Compte créé. Veuillez saisir le code de vérification pour activer votre accès.',
-      requiresVerification: true,
-      email: emailNorm,
-      verificationPreviewCode: verificationCode,
+    res.json({
+      valid: true,
+      invitation: {
+        invitation_code: inv.invitation_code,
+        first_name: inv.first_name,
+        last_name: inv.last_name,
+        email: inv.email,
+        phone: inv.phone,
+        role: inv.role,
+        job_title: inv.job_title,
+        country_name: inv.country_name,
+        country_flag: inv.country_flag,
+        department_name: inv.department_name,
+        source_type: inv.source_type,
+        proposed_by_name: inv.proposed_by_name,
+        proposed_by_role: inv.proposed_by_role,
+        expires_at: inv.expires_at,
+        status: inv.status,
+      },
     });
   } catch (err) {
-    console.error('Register error:', err);
-    res.status(500).json({ error: 'Erreur lors de la création du compte.' });
+    console.error('Verify invitation error:', err);
+    res.status(500).json({ valid: false, error: 'Impossible de vérifier cette invitation.' });
   }
 });
 
@@ -480,12 +552,14 @@ router.post('/auth/verify-email', (req, res) => {
   }
 });
 
-router.post('/auth/activate-account', (req, res) => {
+router.post('/auth/activate-account', async (req, res) => {
   try {
-    const { token, password, confirmPassword } = req.body as {
+    const { token, password, confirmPassword, candidateNote, document } = req.body as {
       token: string;
       password: string;
       confirmPassword: string;
+      candidateNote?: string;
+      document?: UploadedFilePayload | null;
     };
 
     if (!token?.trim() || !password) {
@@ -501,67 +575,226 @@ router.post('/auth/activate-account', (req, res) => {
       return;
     }
 
+    expireStaleInvitations();
     const tokenHash = hashToken(token.trim());
-    const reqRow = db
-      .prepare("SELECT * FROM member_requests WHERE invitation_token_hash = ? AND invitation_status != 'activated'")
+
+    const inv = db
+      .prepare('SELECT * FROM invitations WHERE token_hash = ?')
       .get(tokenHash) as
       | {
           id: number;
-          email: string;
+          user_id: number | null;
+          source_type: string;
+          source_id: number | null;
+          invitation_code: string;
           first_name: string;
           last_name: string;
+          email: string;
+          phone: string;
+          role: InvitableRole;
+          job_title: string | null;
           country_id: number | null;
+          country_code: string | null;
           department_id: number | null;
-          proposed_role: string;
+          status: string;
+          expires_at: string;
+          created_by_user_id: number | null;
         }
       | undefined;
 
-    if (!reqRow) {
+    if (!inv) {
       res.status(400).json({ error: 'Lien d’invitation invalide ou déjà utilisé.' });
       return;
     }
 
-    const userRow = db.prepare('SELECT id, status FROM users WHERE email = ?').get(reqRow.email) as
-      | { id: number; status: string }
-      | undefined;
-
-    if (!userRow) {
-      res.status(404).json({ error: 'Compte associé introuvable.' });
+    if (inv.status !== 'prepared' && inv.status !== 'sent') {
+      res.status(400).json({ error: 'Cette invitation n’est plus active ou a déjà été acceptée.' });
       return;
     }
 
+    if (new Date(inv.expires_at).getTime() <= Date.now()) {
+      db.prepare("UPDATE invitations SET status = 'expired', token_hash = NULL, updated_at = datetime('now') WHERE id = ?").run(
+        inv.id
+      );
+      void syncInvitationRowToSupabaseById(inv.id);
+      res.status(400).json({ error: 'Ce lien d’invitation a expiré. Demandez un nouvel envoi.' });
+      return;
+    }
+
+    let docStoredName: string | null = null;
+    let docOriginalName: string | null = null;
+    let docMimeType: string | null = null;
+    if (document && document.base64Data) {
+      const savedDoc = await saveUploadedFile(document);
+      docStoredName = savedDoc.storedName;
+      docOriginalName = savedDoc.originalName;
+      docMimeType = savedDoc.mimeType;
+    }
+
     const { hash, salt } = hashPassword(password);
+
+    // Register / link user in Supabase Auth (pending DRH confirmation — never confirmed active before DRH!)
+    const supRes = await registerUserInSupabaseAuth({
+      email: inv.email,
+      password,
+      firstName: inv.first_name,
+      lastName: inv.last_name,
+      role: inv.role,
+      countryId: inv.country_id,
+      departmentId: inv.department_id,
+      emailConfirm: false,
+    });
+
+    let userRow = inv.user_id
+      ? (db.prepare('SELECT id, role, member_code, supabase_user_id FROM users WHERE id = ?').get(inv.user_id) as
+          | { id: number; role: string; member_code: string; supabase_user_id: string | null }
+          | undefined)
+      : undefined;
+
+    if (!userRow) {
+      userRow = db
+        .prepare('SELECT id, role, member_code, supabase_user_id FROM users WHERE LOWER(email) = ?')
+        .get(inv.email.toLowerCase()) as
+        | { id: number; role: string; member_code: string; supabase_user_id: string | null }
+        | undefined;
+    }
+
+    let userId: number;
+    let memberCode: string;
+    const effectiveSupabaseUid = supRes.supabaseUserId || userRow?.supabase_user_id || null;
+
+    if (userRow) {
+      userId = userRow.id;
+      memberCode = userRow.member_code;
+      const effectiveRole = userRow.role === 'drh' ? 'drh' : inv.role;
+      db.prepare(
+        `UPDATE users
+         SET password_hash = ?, password_salt = ?, status = 'pending_drh_approval', email_verified = 1,
+             supabase_user_id = COALESCE(?, supabase_user_id),
+             role = ?, country_id = ?, country_code = ?, department_id = ?,
+             job_title = COALESCE(?, job_title),
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(
+        hash,
+        salt,
+        effectiveSupabaseUid,
+        effectiveRole,
+        inv.country_id,
+        inv.country_code,
+        inv.department_id,
+        inv.job_title,
+        userId
+      );
+    } else {
+      memberCode = generateMemberCode();
+      const inserted = db
+        .prepare(
+          `INSERT INTO users (
+            member_code, first_name, last_name, email, phone, country_id, country_code,
+            department_id, role, job_title, status, supabase_user_id, password_hash, password_salt, email_verified
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_drh_approval', ?, ?, ?, 1)`
+        )
+        .run(
+          memberCode,
+          inv.first_name,
+          inv.last_name,
+          inv.email.toLowerCase(),
+          inv.phone,
+          inv.country_id,
+          inv.country_code,
+          inv.department_id,
+          inv.role,
+          inv.job_title,
+          effectiveSupabaseUid,
+          hash,
+          salt
+        );
+      userId = Number(inserted.lastInsertRowid);
+    }
+
+    // Single-use invalidation: clear token_hash and record candidate acceptance awaiting DRH validation
     db.prepare(
-      `UPDATE users
-       SET password_hash = ?, password_salt = ?, status = 'active', email_verified = 1, updated_at = datetime('now')
+      `UPDATE invitations
+       SET status = 'accepted_pending_drh',
+           token_hash = NULL,
+           accepted_at = datetime('now'),
+           user_id = ?,
+           candidate_note = ?,
+           document_filename = COALESCE(?, document_filename),
+           document_original_name = COALESCE(?, document_original_name),
+           document_mime_type = COALESCE(?, document_mime_type),
+           updated_at = datetime('now')
        WHERE id = ?`
-    ).run(hash, salt, userRow.id);
-
-    db.prepare(
-      `UPDATE member_requests
-       SET invitation_status = 'activated', invitation_token_hash = NULL, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(reqRow.id);
-
-    const authToken = createSessionForUser(userRow.id, req);
-    const user = fetchUserProfileById(userRow.id);
-
-    createNotification(
-      userRow.id,
-      'Compte activé avec succès',
-      'Bienvenue sur MY GESTION by iDEVENIR. Votre compte institutionnel est désormais pleinement actif.',
-      'dashboard'
+    ).run(
+      userId,
+      candidateNote?.trim() || null,
+      docStoredName,
+      docOriginalName,
+      docMimeType,
+      inv.id
     );
-    logAudit(userRow.id, 'ACCOUNT_ACTIVATED', 'user', userRow.id, `Activation du compte via WhatsApp (${reqRow.email})`, getClientIp(req));
 
-    res.json({ token: authToken, user, message: 'Compte activé avec succès.' });
+    if (inv.source_type === 'nomination' && inv.source_id) {
+      db.prepare('UPDATE nominations SET invitation_token_hash = NULL, updated_at = datetime(\'now\') WHERE id = ?').run(
+        inv.source_id
+      );
+    } else if (inv.source_type === 'member_request' && inv.source_id) {
+      db.prepare('UPDATE member_requests SET invitation_token_hash = NULL, updated_at = datetime(\'now\') WHERE id = ?').run(
+        inv.source_id
+      );
+    }
+
+    // Revoke any older sessions until DRH confirms integration
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+
+    void syncInvitationRowToSupabaseById(inv.id);
+    void syncProfileToSupabase({
+      supabase_user_id: effectiveSupabaseUid,
+      member_code: memberCode,
+      first_name: inv.first_name,
+      last_name: inv.last_name,
+      email: inv.email,
+      phone: inv.phone,
+      role: inv.role,
+      job_title: inv.job_title,
+      country_id: inv.country_id,
+      country_code: inv.country_code,
+      department_id: inv.department_id,
+      status: 'pending_drh_approval',
+    });
+
+    const roleLabel = inv.job_title || inv.role;
+    notifyAllDrh(
+      'Invitation acceptée — Validation DRH requise',
+      `${inv.first_name} ${inv.last_name} a accepté son invitation pour le poste « ${roleLabel} » (${inv.invitation_code}). Confirmez son intégration dans « Invitations acceptées ».`,
+      'members'
+    );
+
+    // IMPORTANT: Never expose raw token in audit logs
+    logAudit(
+      userId,
+      'INVITATION_ACCEPTED_PENDING_DRH',
+      'invitation',
+      inv.id,
+      `Acceptation enregistrée (${inv.email}) via invitation ${inv.invitation_code} — en attente confirmation DRH`,
+      getClientIp(req)
+    );
+
+    res.json({
+      accepted: true,
+      pendingDrhValidation: true,
+      email: inv.email,
+      message:
+        'Votre acceptation et votre mot de passe ont bien été enregistrés. Votre dossier a été transmis à la DRH ; votre compte sera actif dès sa confirmation officielle.',
+    });
   } catch (err) {
     console.error('Activate account error:', err);
-    res.status(500).json({ error: 'Erreur lors de l’activation du compte.' });
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur lors de l’activation du compte.' });
   }
 });
 
-router.post('/auth/login', (req, res) => {
+router.post('/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body as { email: string; password: string };
     if (!email?.trim() || !password) {
@@ -571,13 +804,50 @@ router.post('/auth/login', (req, res) => {
 
     const emailNorm = email.trim().toLowerCase();
     const row = db
-      .prepare('SELECT id, password_hash, password_salt, status FROM users WHERE email = ?')
+      .prepare('SELECT id, password_hash, password_salt, status, supabase_user_id, first_name, last_name, role, country_id, department_id FROM users WHERE email = ?')
       .get(emailNorm) as
-      | { id: number; password_hash: string; password_salt: string; status: string }
+      | {
+          id: number;
+          password_hash: string;
+          password_salt: string;
+          status: string;
+          supabase_user_id: string | null;
+          first_name: string;
+          last_name: string;
+          role: string;
+          country_id: number | null;
+          department_id: number | null;
+        }
       | undefined;
 
-    if (!row || !verifyPassword(password, row.password_salt, row.password_hash)) {
+    if (!row) {
       res.status(401).json({ error: 'Identifiants incorrects.' });
+      return;
+    }
+
+    if (row.status === 'pending_activation' || !row.password_hash) {
+      res.status(403).json({
+        error:
+          'Votre invitation n’a pas encore été acceptée. Ouvrez votre lien d’invitation reçu sur WhatsApp pour définir votre mot de passe.',
+      });
+      return;
+    }
+
+    if (!verifyPassword(password, row.password_salt, row.password_hash)) {
+      res.status(401).json({ error: 'Identifiants incorrects.' });
+      return;
+    }
+
+    if (row.status === 'pending_drh_approval') {
+      res.status(403).json({
+        error:
+          'Votre acceptation est bien enregistrée et transmise à la DRH. Votre compte ne sera accessible qu’après confirmation définitive de la DRH.',
+      });
+      return;
+    }
+
+    if (row.status === 'rejected') {
+      res.status(403).json({ error: 'Votre demande d’intégration a été refusée par la DRH.' });
       return;
     }
 
@@ -600,12 +870,48 @@ router.post('/auth/login', (req, res) => {
       return;
     }
 
+    // Verify / sync with Supabase Auth
+    const supLogin = await verifySupabasePasswordLogin(emailNorm, password);
+    if (supLogin.verified && supLogin.supabaseUserId && !row.supabase_user_id) {
+      db.prepare('UPDATE users SET supabase_user_id = ? WHERE id = ?').run(supLogin.supabaseUserId, row.id);
+    } else if (!supLogin.verified && !row.supabase_user_id) {
+      // Backfill pre-existing active user into Supabase Auth upon verified login
+      const supBackfill = await registerUserInSupabaseAuth({
+        email: emailNorm,
+        password,
+        firstName: row.first_name,
+        lastName: row.last_name,
+        role: row.role,
+        countryId: row.country_id,
+        departmentId: row.department_id,
+        emailConfirm: true,
+      });
+      if (supBackfill.supabaseUserId) {
+        db.prepare('UPDATE users SET supabase_user_id = ? WHERE id = ?').run(supBackfill.supabaseUserId, row.id);
+      }
+    }
+
+    if (supLogin.supabaseAccessToken) {
+      setUserSupabaseToken(row.id, supLogin.supabaseAccessToken);
+    }
+
     const token = createSessionForUser(row.id, req);
     const user = fetchUserProfileById(row.id);
 
     logAudit(row.id, 'USER_LOGIN', 'session', null, `Connexion réussie (${emailNorm})`, getClientIp(req));
 
-    res.json({ token, user });
+    res.json({
+      token,
+      user,
+      ...(supLogin.supabaseAccessToken && supLogin.supabaseRefreshToken
+        ? {
+            supabaseSession: {
+              access_token: supLogin.supabaseAccessToken,
+              refresh_token: supLogin.supabaseRefreshToken,
+            },
+          }
+        : {}),
+    });
   } catch (err) {
     console.error('Login error:', err);
     res.status(500).json({ error: 'Erreur lors de la connexion.' });
@@ -702,6 +1008,15 @@ router.post('/auth/reset-password', (req, res) => {
        WHERE id = ?`
     ).run(hash, salt, row.id);
 
+    const userMeta = db.prepare('SELECT supabase_user_id FROM users WHERE id = ?').get(row.id) as
+      | { supabase_user_id: string | null }
+      | undefined;
+    void updateSupabaseUserPassword({
+      supabaseUserId: userMeta?.supabase_user_id || null,
+      email: emailNorm,
+      newPassword,
+    });
+
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.id);
     logAudit(row.id, 'PASSWORD_RESET_COMPLETED', 'user', row.id, `Mot de passe réinitialisé (${emailNorm})`, getClientIp(req));
 
@@ -748,6 +1063,26 @@ router.patch('/auth/profile', requireAuth, (req: AuthRequest, res) => {
     ).run(firstName.trim(), lastName.trim(), phone.trim(), req.user!.id);
 
     const updated = fetchUserProfileById(req.user!.id);
+    if (updated) {
+      const supRow = db.prepare('SELECT supabase_user_id FROM users WHERE id = ?').get(req.user!.id) as
+        | { supabase_user_id: string | null }
+        | undefined;
+      void syncProfileToSupabase({
+        supabase_user_id: supRow?.supabase_user_id || null,
+        member_code: updated.member_code,
+        first_name: updated.first_name,
+        last_name: updated.last_name,
+        email: updated.email,
+        phone: updated.phone,
+        role: updated.role,
+        job_title: updated.job_title,
+        country_id: updated.country_id,
+        country_code: updated.country_code || null,
+        department_id: updated.department_id,
+        status: updated.status,
+        joined_at: updated.joined_at || null,
+      });
+    }
     logAudit(req.user!.id, 'PROFILE_UPDATED', 'user', req.user!.id, 'Mise à jour du profil personnel', getClientIp(req));
     res.json({ user: updated });
   } catch (err) {
@@ -774,8 +1109,8 @@ router.post('/auth/change-password', requireAuth, (req: AuthRequest, res) => {
     }
 
     const row = db
-      .prepare('SELECT password_hash, password_salt FROM users WHERE id = ?')
-      .get(req.user!.id) as { password_hash: string; password_salt: string };
+      .prepare('SELECT password_hash, password_salt, supabase_user_id FROM users WHERE id = ?')
+      .get(req.user!.id) as { password_hash: string; password_salt: string; supabase_user_id: string | null };
 
     if (!verifyPassword(currentPassword, row.password_salt, row.password_hash)) {
       res.status(401).json({ error: 'Mot de passe actuel incorrect.' });
@@ -788,6 +1123,12 @@ router.post('/auth/change-password', requireAuth, (req: AuthRequest, res) => {
       salt,
       req.user!.id
     );
+
+    void updateSupabaseUserPassword({
+      supabaseUserId: row.supabase_user_id,
+      email: req.user!.email,
+      newPassword,
+    });
 
     logAudit(req.user!.id, 'PASSWORD_CHANGED', 'user', req.user!.id, 'Changement de mot de passe effectué', getClientIp(req));
     res.json({ message: 'Mot de passe modifié avec succès.' });
@@ -838,6 +1179,7 @@ router.post('/auth/logout', requireAuth, (req: AuthRequest, res) => {
   if (req.sessionId) {
     db.prepare('DELETE FROM sessions WHERE id = ?').run(req.sessionId);
   }
+  clearUserSupabaseToken(req.user!.id);
   logAudit(req.user!.id, 'USER_LOGOUT', 'session', req.sessionId ?? null, 'Déconnexion', getClientIp(req));
   res.json({ message: 'Déconnexion réussie.' });
 });

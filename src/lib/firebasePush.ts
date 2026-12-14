@@ -1,6 +1,6 @@
 import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
 import { getMessaging, getToken, deleteToken, isSupported, onMessage, type Messaging } from 'firebase/messaging';
-import { apiFetch, getSessionToken } from './api.ts';
+import { apiFetch, getSessionToken, resolveApiUrl } from './api.ts';
 import type { FirebasePushConfig } from '../shared/types.ts';
 
 let firebaseApp: FirebaseApp | null = null;
@@ -173,7 +173,8 @@ export async function subscribeForegroundFirebaseMessages(
 }
 
 export function connectNotificationStream(
-  onNotification: (event: { id: number; title: string; message: string; linkModule?: string }) => void
+  onNotification: (event: { id: number; title: string; message: string; linkModule?: string }) => void,
+  onCommunityMessage?: (message: unknown) => void
 ): () => void {
   const token = getSessionToken();
   if (!token) return () => {};
@@ -183,7 +184,7 @@ export function connectNotificationStream(
 
   async function listen() {
     try {
-      const res = await fetch('/api/notifications/stream', {
+      const res = await fetch(resolveApiUrl('/api/notifications/stream'), {
         headers: { Authorization: `Bearer ${token}` },
         signal: controller.signal,
       });
@@ -212,6 +213,13 @@ export function connectNotificationStream(
             try {
               const parsed = JSON.parse(dataLine);
               onNotification(parsed);
+            } catch {
+              // ignore invalid chunk
+            }
+          } else if (eventName === 'community_message' && dataLine && onCommunityMessage) {
+            try {
+              const parsed = JSON.parse(dataLine);
+              onCommunityMessage(parsed);
             } catch {
               // ignore invalid chunk
             }

@@ -1,12 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertCircle,
   Calendar,
+  CheckCircle2,
+  Cloud,
+  Database,
   Download,
   FolderKanban,
   GraduationCap,
   Handshake,
   Megaphone,
   Plus,
+  RefreshCw,
+  ShieldCheck,
   Upload,
   X,
 } from 'lucide-react';
@@ -786,6 +792,20 @@ export const DocumentsView: React.FC<{ currentUser: UserProfile }> = ({ currentU
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Supabase Cloud Storage management
+  const [showSupabaseModal, setShowSupabaseModal] = useState(false);
+  const [supabaseStatus, setSupabaseStatus] = useState<{
+    connected: boolean;
+    url: string;
+    bucket: string;
+    bucketExists: boolean;
+    detectedBuckets: string[];
+    message: string;
+  } | null>(null);
+  const [checkingSupabase, setCheckingSupabase] = useState(false);
+  const [syncingSupabase, setSyncingSupabase] = useState(false);
+  const [supabaseFeedback, setSupabaseFeedback] = useState<string | null>(null);
+
   const load = async () => {
     const res = await apiFetch<{ documents: DocumentRecord[] }>('/api/documents');
     setDocs(res.documents);
@@ -794,6 +814,75 @@ export const DocumentsView: React.FC<{ currentUser: UserProfile }> = ({ currentU
   useEffect(() => {
     void load();
   }, []);
+
+  const handleOpenSupabaseModal = async () => {
+    setShowSupabaseModal(true);
+    setCheckingSupabase(true);
+    setSupabaseFeedback(null);
+    try {
+      const res = await apiFetch<{
+        status: {
+          connected: boolean;
+          url: string;
+          bucket: string;
+          bucketExists: boolean;
+          detectedBuckets: string[];
+          message: string;
+        };
+      }>('/api/admin/supabase-storage/status');
+      setSupabaseStatus(res.status);
+    } catch (err) {
+      setSupabaseFeedback(err instanceof Error ? err.message : 'Erreur de connexion Supabase.');
+    } finally {
+      setCheckingSupabase(false);
+    }
+  };
+
+  const handleTestSupabase = async () => {
+    setCheckingSupabase(true);
+    setSupabaseFeedback(null);
+    try {
+      const res = await apiFetch<{
+        status: {
+          connected: boolean;
+          url: string;
+          bucket: string;
+          bucketExists: boolean;
+          detectedBuckets: string[];
+          message: string;
+        };
+      }>('/api/admin/supabase-storage/test', { method: 'POST' });
+      setSupabaseStatus(res.status);
+      setSupabaseFeedback(res.status.message);
+    } catch (err) {
+      setSupabaseFeedback(err instanceof Error ? err.message : 'Échec du test Supabase.');
+    } finally {
+      setCheckingSupabase(false);
+    }
+  };
+
+  const handleSyncToSupabase = async () => {
+    setSyncingSupabase(true);
+    setSupabaseFeedback(null);
+    try {
+      const res = await apiFetch<{
+        result: {
+          syncedCount: number;
+          failedCount: number;
+          errors: string[];
+        };
+      }>('/api/admin/supabase-storage/sync', { method: 'POST' });
+      setSupabaseFeedback(
+        `Synchronisation terminée : ${res.result.syncedCount} fichier(s) synchronisé(s) vers Supabase Storage.${
+          res.result.failedCount > 0 ? ` (${res.result.failedCount} échecs : ${res.result.errors.join(', ')})` : ''
+        }`
+      );
+    } catch (err) {
+      setSupabaseFeedback(err instanceof Error ? err.message : 'Erreur lors de la synchronisation.');
+    } finally {
+      setSyncingSupabase(false);
+    }
+  };
 
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -816,21 +905,33 @@ export const DocumentsView: React.FC<{ currentUser: UserProfile }> = ({ currentU
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-[#123B66] font-display">Documents & Archives</h1>
           <p className="text-sm text-slate-600 mt-0.5">
             Coffre documentaire sécurisé par pays, département et niveau d’habilitation
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowCreate(true)}
-          className="inline-flex items-center gap-2 px-4 py-2 bg-[#123B66] text-white text-xs font-semibold rounded-lg cursor-pointer"
-        >
-          <Upload className="w-4 h-4" />
-          Déposer un document
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {currentUser.role === 'drh' && (
+            <button
+              type="button"
+              onClick={handleOpenSupabaseModal}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 text-xs font-semibold rounded-lg cursor-pointer transition-colors"
+            >
+              <Cloud className="w-4 h-4 text-emerald-600" />
+              <span>Stockage Supabase</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowCreate(true)}
+            className="inline-flex items-center gap-2 px-4 py-2 bg-[#123B66] text-white text-xs font-semibold rounded-lg cursor-pointer"
+          >
+            <Upload className="w-4 h-4" />
+            Déposer un document
+          </button>
+        </div>
       </div>
 
       {error && <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-sm">{error}</div>}
@@ -939,6 +1040,101 @@ export const DocumentsView: React.FC<{ currentUser: UserProfile }> = ({ currentU
                 Enregistrer dans les archives
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {showSupabaseModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-6 shadow-xl space-y-4 my-8">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+              <div className="flex items-center gap-2.5">
+                <Cloud className="w-5 h-5 text-emerald-600" />
+                <div>
+                  <h2 className="text-lg font-bold text-[#123B66] font-display">Stockage Cloud Supabase</h2>
+                  <p className="text-xs text-slate-500">Stockage dédié des fichiers, documents PDF et photos</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSupabaseModal(false)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500">Instance Supabase :</span>
+                <span className="font-mono font-semibold text-[#123B66] truncate">
+                  https://kxdjpyvttdpfovlkpazm.supabase.co
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500">Bucket configuré :</span>
+                <span className="font-mono font-bold text-slate-800">mygestion</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200">
+                <span className="text-slate-500">Statut du bucket :</span>
+                {checkingSupabase ? (
+                  <span className="text-slate-500 flex items-center gap-1">
+                    <RefreshCw className="w-3 h-3 animate-spin" /> Vérification...
+                  </span>
+                ) : supabaseStatus?.bucketExists ? (
+                  <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> Opérationnel
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 font-semibold text-amber-700">
+                    <AlertCircle className="w-3.5 h-3.5" /> À initialiser dans Supabase
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {supabaseFeedback && (
+              <div className="p-3 bg-slate-100 border border-slate-200 rounded-lg text-xs text-slate-700 whitespace-pre-line">
+                {supabaseFeedback}
+              </div>
+            )}
+
+            {!supabaseStatus?.bucketExists && (
+              <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-3.5 text-xs text-amber-900 space-y-2">
+                <p className="font-bold">Instructions pour finaliser le stockage Supabase :</p>
+                <ol className="list-decimal list-inside space-y-1 text-slate-700">
+                  <li>Ouvrez votre console de projet Supabase (<span className="font-mono text-[11px]">kxdjpyvttdpfovlkpazm</span>).</li>
+                  <li>Cliquez sur le menu <strong>Storage</strong> dans la barre latérale.</li>
+                  <li>Cliquez sur <strong>« New bucket »</strong> et nommez-le <strong>« mygestion »</strong>.</li>
+                  <li>Cochez l'option <strong>« Public bucket »</strong> pour autoriser le partage des documents institutionnels.</li>
+                  <li>Cliquez sur <strong>Save</strong> puis revenez tester ici.</li>
+                </ol>
+                <p className="text-[11px] text-amber-800 italic">
+                  Note : En attendant la création du bucket, vos documents et photos continuent d’être stockés en local sur le serveur sans aucune interruption.
+                </p>
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-200">
+              <button
+                type="button"
+                disabled={checkingSupabase}
+                onClick={handleTestSupabase}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold bg-white border border-slate-300 rounded-lg hover:bg-slate-50 text-slate-700 disabled:opacity-60 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingSupabase ? 'animate-spin' : ''}`} />
+                <span>Tester la connexion</span>
+              </button>
+              <button
+                type="button"
+                disabled={syncingSupabase}
+                onClick={handleSyncToSupabase}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg disabled:opacity-60 cursor-pointer"
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                <span>{syncingSupabase ? 'Synchronisation...' : 'Synchroniser vers Supabase'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

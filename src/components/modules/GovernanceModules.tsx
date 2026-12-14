@@ -5,6 +5,7 @@ import {
   Bell,
   Check,
   Copy,
+  Database,
   Download,
   History,
   KeyRound,
@@ -12,6 +13,7 @@ import {
   Pencil,
   Plus,
   Printer,
+  RefreshCw,
   Send,
   Shield,
   ShieldOff,
@@ -20,6 +22,7 @@ import {
 } from 'lucide-react';
 import {
   apiFetch,
+  INVITATION_STATUS_LABELS,
   LOGO_PATH,
   NOMINATION_CATEGORY_LABELS,
   NOMINATION_STATUS_LABELS,
@@ -394,6 +397,16 @@ export const NominationsView: React.FC<{ currentUser: UserProfile }> = ({ curren
   const [revokeReason, setRevokeReason] = useState('');
 
   const [selectedLetter, setSelectedLetter] = useState<Nomination | null>(null);
+  const [whatsappModal, setWhatsappModal] = useState<{
+    invitationId: number;
+    invitationCode: string;
+    expiresAt: string;
+    activationUrl: string;
+    vercelActivationUrl?: string;
+    whatsappUrl: string;
+    candidateName: string;
+    candidatePhone: string;
+  } | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -511,14 +524,78 @@ export const NominationsView: React.FC<{ currentUser: UserProfile }> = ({ curren
   const handleReview = async (id: number, decision: 'validee' | 'refusee') => {
     setError(null);
     try {
-      await apiFetch(`/api/nominations/${id}/review`, {
+      const res = await apiFetch<{
+        message: string;
+        invitationId?: number;
+        invitationCode?: string;
+        expiresAt?: string;
+        activationUrl?: string;
+        vercelActivationUrl?: string;
+        whatsappUrl?: string;
+        candidateName?: string;
+        candidatePhone?: string;
+      }>(`/api/nominations/${id}/review`, {
         method: 'PATCH',
-        body: JSON.stringify({ decision }),
+        body: JSON.stringify({ decision, origin: window.location.origin }),
       });
-      setFeedback(decision === 'validee' ? 'Nomination validée et lettre de mission émise.' : 'Nomination refusée.');
+      setFeedback(res.message || (decision === 'validee' ? 'Nomination validée et lettre de mission émise.' : 'Nomination refusée.'));
+      if (decision === 'validee' && res.whatsappUrl && res.invitationId) {
+        setWhatsappModal({
+          invitationId: res.invitationId,
+          invitationCode: res.invitationCode || '',
+          expiresAt: res.expiresAt || '',
+          activationUrl: res.activationUrl || '',
+          vercelActivationUrl: res.vercelActivationUrl,
+          whatsappUrl: res.whatsappUrl,
+          candidateName: res.candidateName || '',
+          candidatePhone: res.candidatePhone || '',
+        });
+      }
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur lors de la validation.');
+    }
+  };
+
+  const handleResendInvitation = async (invitationId: number) => {
+    setError(null);
+    try {
+      const res = await apiFetch<{
+        invitationId: number;
+        invitationCode: string;
+        expiresAt: string;
+        activationUrl: string;
+        vercelActivationUrl?: string;
+        whatsappUrl: string;
+        name: string;
+        phone: string;
+      }>(`/api/invitations/${invitationId}/resend`, {
+        method: 'POST',
+        body: JSON.stringify({ origin: window.location.origin }),
+      });
+      setWhatsappModal({
+        invitationId: res.invitationId,
+        invitationCode: res.invitationCode,
+        expiresAt: res.expiresAt,
+        activationUrl: res.activationUrl,
+        vercelActivationUrl: res.vercelActivationUrl,
+        whatsappUrl: res.whatsappUrl,
+        candidateName: res.name,
+        candidatePhone: res.phone,
+      });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Impossible de préparer le lien WhatsApp.');
+    }
+  };
+
+  const handleMarkWhatsAppSent = async (invitationId: number) => {
+    try {
+      await apiFetch(`/api/invitations/${invitationId}/whatsapp-sent`, { method: 'POST' });
+      setFeedback('Envoi WhatsApp confirmé.');
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Impossible de mettre à jour le statut.');
     }
   };
 
@@ -679,65 +756,96 @@ export const NominationsView: React.FC<{ currentUser: UserProfile }> = ({ curren
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100">
-                  {n.status === 'validee' && n.mission_letter_body && (
-                    <>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    {n.status === 'validee' && n.invitation_status && (
+                      <span
+                        className={`px-2.5 py-1 rounded-md font-semibold ${
+                          n.invitation_status === 'activated'
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            : n.invitation_status === 'sent'
+                              ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                              : n.invitation_status === 'expired' || n.invitation_status === 'revoked'
+                                ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                : 'bg-amber-50 text-amber-800 border border-amber-200'
+                        }`}
+                      >
+                        {INVITATION_STATUS_LABELS[n.invitation_status]}
+                        {n.invitation_code ? ` · ${n.invitation_code}` : ''}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    {isDrh && n.status === 'validee' && n.invitation_id && n.invitation_status !== 'activated' && (
                       <button
                         type="button"
-                        onClick={() => generateNominationPdf(n)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#123B66] text-white rounded-lg cursor-pointer"
+                        onClick={() => void handleResendInvitation(n.invitation_id!)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg cursor-pointer"
                       >
-                        <Download className="w-3.5 h-3.5" />
-                        Télécharger lettre PDF
+                        <Send className="w-3.5 h-3.5" />
+                        Envoyer sur WhatsApp
                       </button>
+                    )}
+                    {n.status === 'validee' && n.mission_letter_body && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => generateNominationPdf(n)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#123B66] text-white rounded-lg cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Télécharger lettre PDF
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedLetter(n)}
+                          className="px-3 py-1.5 text-xs font-semibold border border-[#123B66] text-[#123B66] rounded-lg cursor-pointer"
+                        >
+                          Aperçu lettre
+                        </button>
+                      </>
+                    )}
+                    {isDrh && (
                       <button
                         type="button"
-                        onClick={() => setSelectedLetter(n)}
-                        className="px-3 py-1.5 text-xs font-semibold border border-[#123B66] text-[#123B66] rounded-lg cursor-pointer"
+                        onClick={() => openEditModal(n)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold border border-slate-300 text-slate-700 rounded-lg hover:border-[#123B66] cursor-pointer"
                       >
-                        Aperçu lettre
+                        <Pencil className="w-3.5 h-3.5" />
+                        Modifier
                       </button>
-                    </>
-                  )}
-                  {isDrh && (
-                    <button
-                      type="button"
-                      onClick={() => openEditModal(n)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold border border-slate-300 text-slate-700 rounded-lg hover:border-[#123B66] cursor-pointer"
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                      Modifier
-                    </button>
-                  )}
-                  {isDrh && n.status === 'validee' && (
-                    <button
-                      type="button"
-                      onClick={() => setRevokingNom(n)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold border border-rose-300 text-rose-700 rounded-lg hover:bg-rose-50 cursor-pointer"
-                    >
-                      <ShieldOff className="w-3.5 h-3.5" />
-                      Révoquer
-                    </button>
-                  )}
-                  {isDrh && n.status === 'proposee' && (
-                    <>
+                    )}
+                    {isDrh && n.status === 'validee' && (
                       <button
                         type="button"
-                        onClick={() => handleReview(n.id, 'validee')}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-emerald-700 text-white rounded-lg cursor-pointer"
+                        onClick={() => setRevokingNom(n)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold border border-rose-300 text-rose-700 rounded-lg hover:bg-rose-50 cursor-pointer"
                       >
-                        <Check className="w-3.5 h-3.5" />
-                        Valider & Émettre lettre
+                        <ShieldOff className="w-3.5 h-3.5" />
+                        Révoquer
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleReview(n.id, 'refusee')}
-                        className="px-3 py-1.5 text-xs font-semibold bg-rose-700 text-white rounded-lg cursor-pointer"
-                      >
-                        Refuser
-                      </button>
-                    </>
-                  )}
+                    )}
+                    {isDrh && n.status === 'proposee' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleReview(n.id, 'validee')}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-emerald-700 text-white rounded-lg cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          Valider & Émettre lettre
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleReview(n.id, 'refusee')}
+                          className="px-3 py-1.5 text-xs font-semibold bg-rose-700 text-white rounded-lg cursor-pointer"
+                        >
+                          Refuser
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               </div>
             ))
@@ -1181,6 +1289,78 @@ export const NominationsView: React.FC<{ currentUser: UserProfile }> = ({ curren
           </div>
         </div>
       )}
+      {/* WHATSAPP INVITATION MODAL (NOMINATION VALIDATED) */}
+      {whatsappModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold text-emerald-700">Nomination validée par la DRH</p>
+                <h3 className="text-lg font-bold text-[#123B66] font-display">Invitation d’activation WhatsApp</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWhatsappModal(null)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-sm text-slate-600">
+              Un lien d’activation unique (valable jusqu’au{' '}
+              <strong>{whatsappModal.expiresAt ? whatsappModal.expiresAt.slice(0, 10) : '—'}</strong>) a été généré
+              pour <strong>{whatsappModal.candidateName}</strong> ({whatsappModal.candidatePhone}) — Réf.{' '}
+              <span className="font-mono font-bold text-[#123B66]">{whatsappModal.invitationCode}</span>.
+            </p>
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-slate-700 break-all">
+              {whatsappModal.activationUrl}
+            </div>
+            {whatsappModal.vercelActivationUrl &&
+              whatsappModal.vercelActivationUrl !== whatsappModal.activationUrl && (
+                <div className="p-3 bg-sky-50 border border-sky-200 rounded-lg space-y-1">
+                  <p className="text-[11px] font-semibold text-[#123B66]">
+                    Lien officiel Vercel (accompagné dans le message WhatsApp) :
+                  </p>
+                  <p className="text-xs font-mono text-slate-700 break-all">
+                    {whatsappModal.vercelActivationUrl}
+                  </p>
+                </div>
+              )}
+            <p className="text-[11px] text-slate-500">
+              Aucun mot de passe n’est inclus dans le message. Cliquez ci-dessous pour ouvrir WhatsApp et envoyer le lien manuellement.
+            </p>
+            <div className="flex flex-col gap-2 pt-1">
+              <a
+                href={whatsappModal.whatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => void handleMarkWhatsAppSent(whatsappModal.invitationId)}
+                className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg flex items-center justify-center gap-2 shadow-sm"
+              >
+                <Send className="w-4 h-4" />
+                Envoyer sur WhatsApp
+              </a>
+              <button
+                type="button"
+                onClick={() => {
+                  void handleMarkWhatsAppSent(whatsappModal.invitationId);
+                  setWhatsappModal(null);
+                }}
+                className="w-full py-2 border border-emerald-300 text-emerald-800 text-xs font-semibold rounded-lg hover:bg-emerald-50 cursor-pointer"
+              >
+                Confirmer l’envoi manuel
+              </button>
+              <button
+                type="button"
+                onClick={() => setWhatsappModal(null)}
+                className="w-full py-2 bg-white border border-slate-300 text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Fermer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -1259,6 +1439,19 @@ export const SettingsView: React.FC<{
   const [copiedToken, setCopiedToken] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [supabaseStatus, setSupabaseStatus] = useState<{
+    url: string;
+    authReachable: boolean;
+    serviceRoleConfigured: boolean;
+    profilesTableReady: boolean;
+    invitationsTableReady: boolean;
+    communityMessagesTableReady?: boolean;
+    storage: { connected: boolean; bucketExists: boolean; message: string };
+    message: string;
+  } | null>(null);
+  const [supabaseSql, setSupabaseSql] = useState<string | null>(null);
+  const [showSupabaseSql, setShowSupabaseSql] = useState(false);
+  const [copiedSql, setCopiedSql] = useState(false);
 
   const loadSessions = async () => {
     const res = await apiFetch<{ sessions: SessionInfo[] }>('/api/auth/sessions');
@@ -1274,9 +1467,48 @@ export const SettingsView: React.FC<{
     }
   };
 
+  const loadSupabaseStatus = async () => {
+    if (currentUser.role !== 'drh') return;
+    try {
+      const res = await apiFetch<{ status: NonNullable<typeof supabaseStatus> }>('/api/admin/supabase/status');
+      setSupabaseStatus(res.status);
+    } catch {
+      // ignore
+    }
+  };
+
+  const toggleSupabaseSql = async () => {
+    if (showSupabaseSql) {
+      setShowSupabaseSql(false);
+      return;
+    }
+    if (!supabaseSql) {
+      try {
+        const res = await apiFetch<{ sql: string }>('/api/admin/supabase/schema-sql');
+        setSupabaseSql(res.sql);
+      } catch {
+        setError('Impossible de charger le script SQL Supabase.');
+        return;
+      }
+    }
+    setShowSupabaseSql(true);
+  };
+
+  const copySql = async () => {
+    if (!supabaseSql) return;
+    try {
+      await navigator.clipboard.writeText(supabaseSql);
+      setCopiedSql(true);
+      setTimeout(() => setCopiedSql(false), 2000);
+    } catch {
+      // ignore
+    }
+  };
+
   useEffect(() => {
     void loadSessions();
     void loadPushStatus();
+    void loadSupabaseStatus();
   }, []);
 
   const handleEnablePush = async () => {
@@ -1573,6 +1805,99 @@ export const SettingsView: React.FC<{
           </div>
         )}
       </div>
+
+      {currentUser.role === 'drh' && (
+        <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2 text-[#123B66] font-bold text-sm font-display">
+                <Database className="w-4 h-4 text-[#F28C28]" />
+                Supabase — Authentification, Comptes & Invitations
+              </div>
+              <p className="text-xs text-slate-600 mt-0.5">
+                {supabaseStatus?.message || 'Vérification de la connexion Supabase en cours...'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadSupabaseStatus()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 text-slate-700 hover:border-[#123B66] text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Actualiser
+              </button>
+              <button
+                type="button"
+                onClick={() => void toggleSupabaseSql()}
+                className="px-3 py-1.5 bg-[#123B66] hover:bg-[#0D2C4D] text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                {showSupabaseSql ? 'Masquer le SQL & RLS' : 'Afficher SQL & RLS (supabase/schema.sql)'}
+              </button>
+            </div>
+          </div>
+
+          {supabaseStatus && (
+            <div className="grid sm:grid-cols-5 gap-3 text-xs">
+              <div className="bg-[#F4F6F8] p-3 rounded-lg">
+                <p className="text-slate-500">Supabase Auth</p>
+                <p className={`font-semibold mt-0.5 ${supabaseStatus.authReachable ? 'text-emerald-700' : 'text-rose-700'}`}>
+                  {supabaseStatus.authReachable ? 'Connecté' : 'Hors ligne'}
+                </p>
+              </div>
+              <div className="bg-[#F4F6F8] p-3 rounded-lg">
+                <p className="text-slate-500">Table « profiles »</p>
+                <p className={`font-semibold mt-0.5 ${supabaseStatus.profilesTableReady ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  {supabaseStatus.profilesTableReady ? 'Prête (RLS actif)' : 'À créer (SQL Editor)'}
+                </p>
+              </div>
+              <div className="bg-[#F4F6F8] p-3 rounded-lg">
+                <p className="text-slate-500">Table « invitations »</p>
+                <p className={`font-semibold mt-0.5 ${supabaseStatus.invitationsTableReady ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  {supabaseStatus.invitationsTableReady ? 'Prête (RLS actif)' : 'À créer (SQL Editor)'}
+                </p>
+              </div>
+              <div className="bg-[#F4F6F8] p-3 rounded-lg">
+                <p className="text-slate-500">Communautés (Realtime)</p>
+                <p
+                  className={`font-semibold mt-0.5 ${
+                    supabaseStatus.communityMessagesTableReady ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  {supabaseStatus.communityMessagesTableReady ? 'Prête (Realtime)' : 'À créer (SQL Editor)'}
+                </p>
+              </div>
+              <div className="bg-[#F4F6F8] p-3 rounded-lg">
+                <p className="text-slate-500">Clé Service Role serveur</p>
+                <p className={`font-semibold mt-0.5 ${supabaseStatus.serviceRoleConfigured ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  {supabaseStatus.serviceRoleConfigured ? 'Configurée' : 'Optionnelle (env)'}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {showSupabaseSql && supabaseSql && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-semibold text-slate-700">
+                  Script à exécuter dans Supabase → SQL Editor :
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void copySql()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 rounded text-xs font-semibold text-[#123B66] cursor-pointer"
+                >
+                  <Copy className="w-3 h-3" />
+                  {copiedSql ? 'SQL copié' : 'Copier le script SQL'}
+                </button>
+              </div>
+              <pre className="max-h-64 overflow-auto p-3 bg-slate-900 text-slate-100 rounded-lg text-[11px] font-mono leading-relaxed">
+                {supabaseSql}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200">
